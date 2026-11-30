@@ -13,8 +13,10 @@ def register_blueprints(app: Flask) -> None:
         catalog,
         catalog_import,
         catalog_photos,
+        customers,
         me,
         ops,
+        orders,
         staff,
         stock,
         stores,
@@ -32,5 +34,7 @@ def register_blueprints(app: Flask) -> None:
         catalog_import,
         catalog_photos,
         stock,
+        customers,
+        orders,
     ):
         app.register_blueprint(module.bp)

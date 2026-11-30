@@ -23,7 +23,7 @@ import yaml
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 SPECS_DIR = Path(os.environ.get("BOS_SPECS_DIR") or _REPO_ROOT / "specs")
-FEATURES = ("001-platform-foundation", "002-native-catalog-inventory")
+FEATURES = ("001-platform-foundation", "002-native-catalog-inventory", "003-sales-orders")
 FEATURE_DIRS = [SPECS_DIR / feature for feature in FEATURES]
 
 PERMISSIONS_CONTRACTS = [folder / "contracts" / "permissions.md" for folder in FEATURE_DIRS]

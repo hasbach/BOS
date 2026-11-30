@@ -1,0 +1,165 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { useLocale, useTranslations } from "next-intl";
+
+import { AppBar } from "@/components/AppBar";
+import { Card } from "@/components/Card";
+import { Chip } from "@/components/Chip";
+import { Empty } from "@/components/Empty";
+import { ErrorState } from "@/components/ErrorState";
+import { Field } from "@/components/Field";
+import { Loading } from "@/components/Loading";
+import { Screen, ScreenBody } from "@/components/Screen";
+import { useMeStores } from "@/components/StoresProvider";
+import { Link } from "@/i18n/navigation";
+import { errorMessage } from "@/lib/errors";
+import { formatAmount } from "@/lib/money";
+import { listOrders } from "@/lib/orders";
+import type { OrderSummary, SalesStatus } from "@/lib/orders";
+
+import styles from "./orders.module.css";
+
+const STATUS_FILTERS: Array<SalesStatus | "all"> = ["all", "draft", "confirmed", "cancelled"];
+
+function toneForSales(status: SalesStatus): "ok" | "warn" | "bad" | "neutral" {
+  if (status === "confirmed") return "ok";
+  if (status === "cancelled") return "bad";
+  return "warn";
+}
+
+export function OrdersList() {
+  const t = useTranslations("orders");
+  const tErrors = useTranslations();
+  const locale = useLocale();
+  const stores = useMeStores();
+
+  const [q, setQ] = useState("");
+  const [salesFilter, setSalesFilter] = useState<SalesStatus | "all">("all");
+  const [storeFilter, setStoreFilter] = useState("");
+  const [orders, setOrders] = useState<OrderSummary[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [refreshTick, setRefreshTick] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    listOrders({
+      q: q.trim() || undefined,
+      sales_status: salesFilter === "all" ? undefined : salesFilter,
+      store_id: storeFilter || undefined,
+      limit: 40,
+    })
+      .then((list) => {
+        if (!active) return;
+        setOrders(list);
+        setError(null);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setError(errorMessage(tErrors, err));
+        setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [q, salesFilter, storeFilter, refreshTick, tErrors]);
+
+  const reload = () => {
+    setLoading(true);
+    setError(null);
+    setRefreshTick((n) => n + 1);
+  };
+
+  return (
+    <Screen>
+      <AppBar title={t("title")} />
+      <ScreenBody>
+        <div className={styles.stack}>
+          <Field
+            label={t("searchPlaceholder")}
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+          />
+
+          <div className={styles.pillRow} role="group" aria-label={t("dimensions.sales")}>
+            {STATUS_FILTERS.map((s) => (
+              <button
+                key={s}
+                type="button"
+                className={`${styles.pill} ${salesFilter === s ? styles.pillOn : ""}`}
+                onClick={() => setSalesFilter(s)}
+              >
+                {s === "all" ? t("allStatuses") : t(`salesStatus.${s}`)}
+              </button>
+            ))}
+          </div>
+
+          {stores.length > 1 ? (
+            <select
+              aria-label={t("allStores")}
+              className={styles.select}
+              value={storeFilter}
+              onChange={(e) => setStoreFilter(e.target.value)}
+            >
+              <option value="">{t("allStores")}</option>
+              {stores.map((st) => (
+                <option key={st.id} value={st.id}>
+                  {st.name}
+                </option>
+              ))}
+            </select>
+          ) : null}
+
+          {loading ? (
+            <Loading />
+          ) : error ? (
+            <ErrorState message={error} onRetry={reload} />
+          ) : orders.length === 0 ? (
+            <Empty title={t("empty")} />
+          ) : (
+            <div className={styles.stack}>
+              {orders.map((order) => (
+                <Link key={order.id} href={`/orders/${order.id}`} className={styles.orderLink}>
+                  <Card>
+                    <div className={styles.row}>
+                      <strong>{order.order_number}</strong>
+                      <strong>{formatAmount(order.total_cod, order.currency, locale)}</strong>
+                    </div>
+                    <div className={styles.meta} style={{ marginTop: 4 }}>
+                      {order.customer_name || order.customer_phone || order.source_store_name} ·{" "}
+                      {t("linesCount", { count: order.line_count })} ·{" "}
+                      {t("storesCount", { count: order.store_count })}
+                    </div>
+                    <div className={styles.chips} style={{ marginTop: 8 }}>
+                      <Chip tone={toneForSales(order.sales_status)}>
+                        {t(`salesStatus.${order.sales_status}`)}
+                      </Chip>
+                      {order.fulfillment_status ? (
+                        <Chip tone="info">
+                          {t(`fulfillmentStatus.${order.fulfillment_status}`)}
+                        </Chip>
+                      ) : null}
+                      {order.delivery_status ? (
+                        <Chip tone="neutral">
+                          {t(`deliveryStatus.${order.delivery_status}`)}
+                        </Chip>
+                      ) : null}
+                      {order.payment_status ? (
+                        <Chip tone="neutral">
+                          {t(`paymentStatus.${order.payment_status}`)}
+                        </Chip>
+                      ) : null}
+                    </div>
+                  </Card>
+                </Link>
+              ))}
+            </div>
+          )}
+        </div>
+      </ScreenBody>
+    </Screen>
+  );
+}
