@@ -10,15 +10,25 @@ their orders, stores and staff from one place. It ships as one platform in two e
 - **BOS Commerce** for businesses that connect WooCommerce and run several stores.
 
 The product brief is [social_commerce_saas_mvp_speckit.md](social_commerce_saas_mvp_speckit.md).
-This repository currently contains two completed milestones:
+This repository currently contains four completed milestones (the complete native **BOS Social** Core MVP):
 
 - **M0, the platform foundation**: businesses (tenants) with row-level isolation, stores,
   staff, roles and store access, sign-in, the operator area for Beta staff, the history
   (audit) trail, and the English/Arabic mobile app shell.
 - **M1, native catalog and inventory**: products with variants and photos, bilingual
   search, CSV import, stock adjustments and history, low stock, and stock reservations.
+- **M2, sales and orders**: tenant-scoped customers, persistent draft baskets, tracked and
+  custom untracked order items, separate source store and per-line owning store attribution,
+  WhatsApp click-to-chat / copy confirmation, atomic all-or-nothing stock reservation on
+  confirmation, guarded cancellation, and controlled post-confirmation amendments.
+- **M3, packing, delivery, COD and reports**: mobile packing queue and combined-store
+  picklists, exception flagging, courier directory, consolidated master shipments with
+  atomic stock consumption on dispatch, CSV handoff manifests, delivery outcomes, append-only
+  COD settlement ledger, returns quarantine and authorized restock inspection, and KPI
+  reports with per-store attribution and CSV export.
 
-Orders (M2, next), delivery, WhatsApp and WooCommerce come in later milestones; see the
+WhatsApp Cloud API inbox (M3.5, conditional on Meta eligibility) and WooCommerce
+connected-commerce milestones (M4–M7) come next; see the
 [roadmap](social_commerce_saas_mvp_speckit.md#92-implementation-milestones-features-not-spec-kit-command-phases).
 
 - Constitution: [.specify/memory/constitution.md](.specify/memory/constitution.md)
