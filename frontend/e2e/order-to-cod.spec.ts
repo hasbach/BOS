@@ -39,7 +39,7 @@ test("a sales draft goes through packing, dispatch, and courier remittance", asy
     await page.goto(`/${locale}/packing`);
     await button("packing.openPicklist").click();
     for (const store of [world.storeA, world.storeB]) {
-      await expect(page.getByText(`1x Item from ${store.name}`, { exact: true })).toBeVisible();
+      await expect(page.getByText(`1× Item from ${store.name}`, { exact: true })).toBeVisible();
     }
     await button("packing.markVerified").first().click();
     await expect(button("packing.markVerified")).toHaveCount(1);
@@ -56,7 +56,7 @@ test("a sales draft goes through packing, dispatch, and courier remittance", asy
       exact: true,
     })).toBeVisible();
 
-    await button("delivery.tabs.settlements").click();
+    await page.getByRole("tab", { name: text(locale, "delivery.tabs.settlements"), exact: true }).click();
     await page.getByLabel(text(locale, "delivery.amount"), { exact: true }).fill("20");
     await button("delivery.saveEntry").click();
     await expect(page.getByText(text(locale, "delivery.entrySaved"), { exact: true })).toBeVisible();
