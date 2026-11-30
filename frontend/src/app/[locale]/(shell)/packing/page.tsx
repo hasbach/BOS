@@ -6,6 +6,7 @@ import { routing } from "@/i18n/routing";
 import { titleFrom } from "@/lib/metadata";
 
 import { PackingWorkspace } from "./PackingWorkspace";
+import { TabGuard } from "../TabGuard";
 
 export const generateMetadata = titleFrom("tabs.packing");
 
@@ -14,5 +15,5 @@ export default async function Page({ params }: { params: Promise<{ locale: strin
   if (!hasLocale(routing.locales, locale)) notFound();
   setRequestLocale(locale);
 
-  return <PackingWorkspace />;
+  return <TabGuard tab="packing"><PackingWorkspace /></TabGuard>;
 }

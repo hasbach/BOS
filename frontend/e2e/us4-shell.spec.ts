@@ -100,9 +100,8 @@ test("owner, sales and packing agents get their tabs and start tab; the language
     const nav = page.getByRole("navigation", { name: t("tabs.aria") });
     await expect(nav.getByRole("link")).toHaveText(person.tabs.map((tab) => t(`tabs.${tab}`)));
     await expect(nav.getByRole("link", { name: t(`tabs.${person.start}`) })).toHaveAttribute("aria-current", "page");
-    // The coming-soon placeholder, not an error.
+    // The start tab's own screen, not an error.
     await expect(page.getByRole("heading", { name: t(`tabs.${person.start}`), level: 1 })).toBeVisible();
-    await expect(page.getByText(t("soon.chip"))).toBeVisible();
     // (Next adds an alert region of its own for route changes, so look for the retry button instead.)
     await expect(page.getByRole("button", { name: t("ui.retry") })).toHaveCount(0);
     await expect(page.locator("html")).toHaveAttribute("dir", locale === "ar" ? "rtl" : "ltr");

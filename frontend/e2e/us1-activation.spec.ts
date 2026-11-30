@@ -93,11 +93,11 @@ test("operator sets up a business and the owner activates it", async ({ browser,
   await owner.getByRole("button", { name: t("auth.activate.submit") }).click();
 
   // ---- 5. Lands on the signed-in home in the chosen language -------------------------------------
-  // The app opens on the start tab the server chose (Sales for an owner): a placeholder in M0.
+  // The app opens on the start tab the server chose (Sales for an owner); More shows the business.
   await expect(owner).toHaveURL(new RegExp(`/${locale}/sales$`));
   await expect(owner.getByRole("heading", { name: t("tabs.sales"), level: 1 })).toBeVisible();
-  await expect(owner.getByText(details.businessName)).toBeVisible();
   await openTab(owner, t("tabs.more"));
+  await expect(owner.getByText(details.businessName)).toBeVisible();
   await expect(owner.getByText(details.ownerName).first()).toBeVisible();
   await expect(owner.locator("html")).toHaveAttribute("lang", locale);
 
@@ -117,6 +117,7 @@ test("operator sets up a business and the owner activates it", async ({ browser,
   const { context: signInContext, page: signIn } = await freshPage(browser, origin);
   await userSignInUi(signIn, locale, details.ownerPhoneInternational, PASSWORD);
   await expect(signIn.getByRole("heading", { name: t("tabs.sales"), level: 1 })).toBeVisible();
+  await openTab(signIn, t("tabs.more"));
   await expect(signIn.getByText(details.businessName)).toBeVisible();
   await signInContext.close();
 

@@ -396,7 +396,7 @@ it("renders the localized Sales shortcut on the server and sends only count and 
   const html = renderToString(<NextIntlClientProvider locale="ar" messages={ar}><MeContext.Provider value={arabicOwner}>{element}</MeContext.Provider></NextIntlClientProvider>);
   expect(html).toContain("جينز أزرق");
   expect(html).toContain("قميص أبيض");
-  expect(element.props.top.props.seed.value.data).toEqual({ total: 5, first: ["جينز أزرق 32", "قميص أبيض 32"] });
+  expect(element.props.children.props.top.props.seed.value.data).toEqual({ total: 5, first: ["جينز أزرق 32", "قميص أبيض 32"] });
   expect(fetch).toHaveBeenCalledWith(expect.stringMatching(/\/catalog\/low-stock$/), expect.objectContaining({ cache: "no-store" }));
   const calls = catalogApi(() => reply(200, firstPage));
   renderMe(element, arabicOwner, "ar");

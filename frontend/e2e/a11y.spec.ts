@@ -384,7 +384,9 @@ async function m1Keyboard(page: Page, root: Locator, dialog: boolean, label: str
 
   // Measure all rendered controls (including radio choices that are not Tab stops).
   const controls = await root.locator(M1_CONTROLS).evaluateAll((nodes) => nodes.flatMap((node, index) => {
-    if (node.closest('nextjs-portal, [inert], [hidden]') || node.matches(':disabled, [aria-disabled=true]')) return [];
+    // The Next.js dev overlay renders inside nextjs-portal's shadow root, which closest() cannot leave.
+    const overlayHost = (node.getRootNode() as ShadowRoot).host;
+    if (overlayHost?.closest('nextjs-portal') || node.closest('nextjs-portal, [inert], [hidden]') || node.matches(':disabled, [aria-disabled=true]')) return [];
     const style = getComputedStyle(node);
     const { width, height } = node.getBoundingClientRect();
     if (style.visibility !== 'visible' || !width || !height) return [];
