@@ -72,7 +72,9 @@ export const ERROR_CODES = [
   "variant_has_allocations",
   "version_conflict",
   "weak_password",
+  "whatsapp_not_connected",
   "whatsapp_number_in_use",
+  "window_expired",
   "wrong_password",
 ] as const;
 

@@ -53,6 +53,8 @@
     "pick_incomplete": "تحقّق من كل الكميات قبل التغليف، أو أدخل سبب التجاوز.",
     "return_already_inspected": "تم فحص هذا المرتجع بالفعل.",
     "shipment_exists": "توجد شحنة مسجّلة لهذه الطلبية بالفعل.",
+    "whatsapp_not_connected": "هذا المتجر غير متصل بواجهة WhatsApp Cloud API. استخدم النسخ أو الفتح في واتساب.",
+    "window_expired": "انتهت نافذة خدمة العملاء (24 ساعة). أرسل قالباً معتمداً بدلاً من ذلك.",
     "whatsapp_number_in_use": "رقم واتساب هذا مستخدم في متجر آخر.",
     "store_name_in_use": "يوجد متجر بهذا الاسم.",
     "confirmation_required": "يرجى التأكيد للمتابعة.",
@@ -1556,5 +1558,43 @@
     "byStore": "التوزيع حسب المتجر",
     "noStoreData": "لا توجد أصناف مؤكدة بعد.",
     "masterCountNote": "الطلبيات المشتركة بين عدة متاجر تُحتسب مرة واحدة في المجاميع الكلية."
+  },
+  "chat": {
+    "title": "صندوق واتساب",
+    "openInbox": "صندوق واتساب",
+    "tabs": {
+      "conversations": "المحادثات",
+      "connections": "إعداد Cloud API"
+    },
+    "newChat": "محادثة جديدة",
+    "startChat": "فتح محادثة",
+    "noConversations": "لا توجد محادثات واتساب بعد.",
+    "windowOpen": "نافذة 24 ساعة مفتوحة",
+    "windowExpired": "يلزم قالب معتمد (انتهت 24 ساعة)",
+    "notConnected": "غير متصل — افتح في واتساب",
+    "createOrder": "إنشاء طلبية من هذه المحادثة",
+    "backToInbox": "الصندوق",
+    "messagePlaceholder": "اكتب رداً…",
+    "templateName": "اسم القالب المعتمد",
+    "send": "إرسال",
+    "sendTemplate": "إرسال قالب معتمد",
+    "simulateInbound": "محاكاة رسالة عميل (اختبار محلي)",
+    "simulatePlaceholder": "اكتب رسالة عميل تجريبية…",
+    "simulateSend": "استلام",
+    "phoneNumberId": "معرّف رقم الهاتف (Meta)",
+    "wabaId": "معرّف حساب واتساب (WABA)",
+    "accessToken": "رمز الوصول (اتركه فارغاً للإبقاء على الحالي)",
+    "verifyToken": "رمز التحقق من Webhook",
+    "coexistenceStatus": "حالة التعايش (Coexistence)",
+    "statuses": {
+      "pending": "بانتظار الأهلية",
+      "eligible": "مؤهّل",
+      "not_eligible": "غير مؤهّل (بديل النسخ فقط)",
+      "connected": "متصل"
+    },
+    "saveConnection": "حفظ الاتصال",
+    "enableSandbox": "تفعيل الوضع التجريبي المحلي",
+    "connectionSaved": "تم حفظ إعداد اتصال WhatsApp Cloud API",
+    "tokenSaved": "الرمز محفوظ ومشفّر"
   }
 }

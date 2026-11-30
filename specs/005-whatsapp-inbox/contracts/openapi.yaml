@@ -1,0 +1,96 @@
+openapi: 3.1.0
+info:
+  title: BOS API — WhatsApp Cloud API Inbox (M3.5)
+  version: 0.1.0
+  description: |
+    Contract for milestone M3.5: per-store official WhatsApp Cloud API connections,
+    store-scoped conversation list and two-way chat, 24-hour customer service window
+    enforcement, approved templates, and official webhook receiver.
+servers:
+  - url: /api/v1
+
+tags:
+  - name: chat
+  - name: webhooks
+
+paths:
+  /chat/connections:
+    get:
+      tags: [chat]
+      summary: List store WhatsApp Cloud API connections (permission chat.view, store-filtered)
+      responses:
+        '200': { description: OK }
+        '403': { description: "`forbidden`" }
+    put:
+      tags: [chat]
+      summary: Configure or update a store's WhatsApp Cloud API connection (permission store.manage)
+      responses:
+        '200': { description: OK }
+        '400': { description: "`validation_failed` (`store_id: required`, `coexistence_status: invalid`)" }
+        '403': { description: "`forbidden`" }
+        '404': { description: "`not_found`" }
+
+  /chat/conversations:
+    get:
+      tags: [chat]
+      summary: List WhatsApp conversations for permitted stores (permission chat.view, store-filtered)
+      responses:
+        '200': { description: OK }
+        '403': { description: "`forbidden`" }
+    post:
+      tags: [chat]
+      summary: Start or open a conversation for a customer phone and store (permission chat.send, store-filtered)
+      responses:
+        '201': { description: Created }
+        '400': { description: "`validation_failed` (`store_id: required`, `customer_phone: required`, `customer_phone: invalid_phone`)" }
+        '403': { description: "`forbidden`" }
+        '404': { description: "`not_found`" }
+
+  /chat/conversations/{conversationId}:
+    get:
+      tags: [chat]
+      summary: Get conversation details and message history (permission chat.view, store-filtered)
+      parameters:
+        - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: OK }
+        '403': { description: "`forbidden`" }
+        '404': { description: "`not_found`" }
+
+  /chat/conversations/{conversationId}/messages:
+    post:
+      tags: [chat]
+      summary: Send a message, template, or order confirmation (permission chat.send, store-filtered; Idempotent)
+      parameters:
+        - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Sent }
+        '400': { description: "`validation_failed` (`body: required`, `message_type: invalid`, `template_name: required`)" }
+        '403': { description: "`forbidden`" }
+        '404': { description: "`not_found`" }
+        '409': { description: "`window_expired` or `whatsapp_not_connected` or `idempotency_conflict` — 24-hour window expired or store not connected" }
+
+  /chat/conversations/{conversationId}/simulate-inbound:
+    post:
+      tags: [chat]
+      summary: Simulate an inbound customer WhatsApp message in development/testing (permission chat.send, store-filtered)
+      parameters:
+        - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Created }
+        '400': { description: "`validation_failed` (`body: required`)" }
+        '403': { description: "`forbidden`" }
+        '404': { description: "`not_found`" }
+
+  /webhooks/whatsapp:
+    get:
+      tags: [webhooks]
+      summary: Official Meta WhatsApp Cloud API webhook verification challenge (public)
+      responses:
+        '200': { description: Verified }
+        '403': { description: "`forbidden` — invalid verify token" }
+    post:
+      tags: [webhooks]
+      summary: Official Meta WhatsApp Cloud API inbound message and status webhook (public, idempotent)
+      responses:
+        '200': { description: Accepted }
