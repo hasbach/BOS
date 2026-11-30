@@ -45,11 +45,12 @@ _GRANTS: dict[str, frozenset[Role]] = {
     "catalog.view": _EVERYONE,
     "catalog.manage": _MANAGEMENT,
     "stock.adjust": _MANAGEMENT,
-    # --- Reserved for later milestones: defined now, not exercised yet ---
+    # --- M2: enforced now (sales and orders) ---
     "order.create": _SELLING,
     "order.confirm": _SELLING,
     "order.cancel": _SELLING,
     "order.amend": _SELLING,
+    # --- Reserved for later milestones: defined now, not exercised yet ---
     "packing.work": _PACKING,
     "dispatch.work": _DISPATCH,
     "settlement.manage": _DISPATCH,
@@ -64,8 +65,17 @@ ROLE_PERMISSIONS: dict[Role, frozenset[str]] = {
 }
 
 # Permissions that additionally require the action to concern one of the user's stores.
-# ``catalog.view`` (M1) is scoped through the data: a product is listed in several stores.
-STORE_SCOPED: frozenset[str] = frozenset({"store.view", "catalog.view"})
+# ``catalog.view`` (M1) and M2 order permissions are scoped through the data.
+STORE_SCOPED: frozenset[str] = frozenset(
+    {
+        "store.view",
+        "catalog.view",
+        "order.create",
+        "order.confirm",
+        "order.cancel",
+        "order.amend",
+    }
+)
 
 # Tab -> roles that see it, in display order.
 _TABS: tuple[tuple[str, frozenset[Role]], ...] = (

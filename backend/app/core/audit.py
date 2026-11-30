@@ -67,6 +67,15 @@ EVENTS: frozenset[str] = frozenset(
         "stock.released",
         "stock.consumed",
         "catalog.imported",
+        # M2: sales and orders
+        "customer.created",
+        "customer.updated",
+        "order.draft_created",
+        "order.draft_updated",
+        "order.draft_deleted",
+        "order.confirmed",
+        "order.cancelled",
+        "order.amended",
     }
 )
 

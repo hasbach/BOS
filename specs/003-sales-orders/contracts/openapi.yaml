@@ -1,0 +1,406 @@
+openapi: 3.1.0
+info:
+  title: BOS API — Sales and Orders (M2)
+  version: 0.1.0
+  description: |
+    Contract for milestone M2: customers, draft baskets, order confirmation with atomic
+    stock reservation, cancellation, and controlled post-confirmation amendments.
+    All paths are under /api/v1 on the same origin as the web app.
+servers:
+  - url: /api/v1
+
+tags:
+  - name: customers
+  - name: orders
+
+paths:
+  /customers:
+    get:
+      tags: [customers]
+      summary: Search and list customers (permission order.create)
+      parameters:
+        - { name: q, in: query, schema: { type: string, minLength: 1, maxLength: 100 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/CustomerList' } } } }
+        '400': { description: "`validation_failed` (`q: too_long`, `limit: invalid`) — invalid query" }
+        '403': { description: "`forbidden` — missing order.create" }
+    post:
+      tags: [customers]
+      summary: Create a customer (permission order.create; Idempotent)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CustomerIn' }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Customer' } } } }
+        '400': { description: "`validation_failed` (`name: required`, `name: too_long`, `phone: required`, `phone: invalid_phone`, `address_line: too_long`, `area: too_long`, `landmark: too_long`, `notes: too_long`) or `invalid_idempotency_key`" }
+        '403': { description: "`forbidden` — missing order.create" }
+        '409': { description: "`customer_phone_in_use` or `idempotency_conflict` — duplicate phone in business" }
+
+  /customers/{customerId}:
+    get:
+      tags: [customers]
+      summary: Get one customer (permission order.create)
+      parameters:
+        - { name: customerId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Customer' } } } }
+        '403': { description: "`forbidden` — missing order.create" }
+        '404': { description: "`not_found` — unknown customer" }
+    patch:
+      tags: [customers]
+      summary: Update a customer (permission order.create)
+      parameters:
+        - { name: customerId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CustomerPatch' }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Customer' } } } }
+        '400': { description: "`validation_failed` (`name: required`, `name: too_long`, `phone: invalid_phone`, `address_line: too_long`, `area: too_long`, `landmark: too_long`, `notes: too_long`)" }
+        '403': { description: "`forbidden` — missing order.create" }
+        '404': { description: "`not_found` — unknown customer" }
+        '409': { description: "`customer_phone_in_use` — phone already used by another customer" }
+
+  /orders:
+    get:
+      tags: [orders]
+      summary: List and filter orders (permission store.view, store-filtered)
+      parameters:
+        - { name: q, in: query, schema: { type: string, minLength: 1, maxLength: 100 } }
+        - { name: sales_status, in: query, schema: { enum: [draft, confirmed, cancelled] } }
+        - { name: fulfillment_status, in: query, schema: { enum: [pending_pick, picking, packed, dispatched, exception] } }
+        - { name: delivery_status, in: query, schema: { enum: [not_assigned, with_courier, delivered, failed, rescheduled, returning, returned, lost] } }
+        - { name: payment_status, in: query, schema: { enum: [not_collected, collected_by_courier, partially_remitted, settled] } }
+        - { name: store_id, in: query, schema: { type: string, format: uuid } }
+        - { name: source_channel, in: query, schema: { enum: [whatsapp, instagram, facebook, phone, in_person, other] } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 25 } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/OrderList' } } } }
+        '400': { description: "`validation_failed` (`q: too_long`, `sales_status: invalid`, `fulfillment_status: invalid`, `delivery_status: invalid`, `payment_status: invalid`, `store_id: invalid`, `source_channel: invalid`, `limit: invalid`)" }
+        '404': { description: "`not_found` — store_id outside caller stores" }
+    post:
+      tags: [orders]
+      summary: Create a draft order (permission order.create, store-filtered; Idempotent)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrderDraftIn' }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/OrderDetail' } } } }
+        '400': { description: "`validation_failed` (`source_store_id: required`, `source_store_id: invalid`, `source_channel: invalid`, `currency: invalid`, `delivery_fee: invalid`, `delivery_fee: not_whole`, `discount_amount: invalid`, `discount_amount: not_whole`, `lines: too_many`, `quantity: invalid`, `unit_price: invalid`, `unit_price: not_whole`, `custom_description: required`, `owning_store_id: required`, `variant_id: required`) or `invalid_idempotency_key`" }
+        '403': { description: "`forbidden` — missing order.create" }
+        '404': { description: "`not_found` — store, customer or variant outside caller scope" }
+        '409': { description: "`idempotency_conflict` — key reused with different payload" }
+
+  /orders/{orderId}:
+    get:
+      tags: [orders]
+      summary: Get one order with lines and amendments (permission store.view, store-filtered)
+      parameters:
+        - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/OrderDetail' } } } }
+        '404': { description: "`not_found` — unknown or out-of-scope order" }
+    patch:
+      tags: [orders]
+      summary: Update a draft order (permission order.create, store-filtered)
+      parameters:
+        - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrderDraftPatch' }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/OrderDetail' } } } }
+        '400': { description: "`validation_failed` (`source_store_id: invalid`, `source_channel: invalid`, `currency: invalid`, `delivery_fee: invalid`, `delivery_fee: not_whole`, `discount_amount: invalid`, `discount_amount: not_whole`, `lines: too_many`, `quantity: invalid`, `unit_price: invalid`, `unit_price: not_whole`, `custom_description: required`, `owning_store_id: required`, `variant_id: required`)" }
+        '403': { description: "`forbidden` — missing order.create" }
+        '404': { description: "`not_found` — unknown or out-of-scope order" }
+        '409': { description: "`order_not_draft` or `version_conflict` — only draft orders may be edited directly" }
+    delete:
+      tags: [orders]
+      summary: Delete a draft order (permission order.create, store-filtered)
+      parameters:
+        - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Deleted }
+        '403': { description: "`forbidden` — missing order.create" }
+        '404': { description: "`not_found` — unknown or out-of-scope order" }
+        '409': { description: "`order_not_draft` — only draft orders may be deleted" }
+
+  /orders/{orderId}/confirm:
+    post:
+      tags: [orders]
+      summary: Confirm a draft order and atomically reserve tracked inventory (permission order.confirm, store-filtered; Idempotent)
+      parameters:
+        - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Confirmed, content: { application/json: { schema: { $ref: '#/components/schemas/OrderDetail' } } } }
+        '400': { description: "`validation_failed` (`customer_phone: required`, `delivery_address: required`, `lines: required`) or `invalid_idempotency_key`" }
+        '403': { description: "`forbidden` — missing order.confirm" }
+        '404': { description: "`not_found` — unknown or out-of-scope order" }
+        '409': { description: "`insufficient_stock` or `variant_archived` or `order_cancelled` or `idempotency_conflict` — atomic confirmation refused" }
+        '503': { description: "`try_again` — lock timeout or deadlock" }
+
+  /orders/{orderId}/cancel:
+    post:
+      tags: [orders]
+      summary: Cancel a draft or pre-dispatched confirmed order (permission order.cancel, store-filtered)
+      parameters:
+        - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        '200': { description: Cancelled, content: { application/json: { schema: { $ref: '#/components/schemas/OrderDetail' } } } }
+        '400': { description: "`validation_failed` (`reason: required`, `reason: too_long`)" }
+        '403': { description: "`forbidden` — missing order.cancel" }
+        '404': { description: "`not_found` — unknown or out-of-scope order" }
+        '409': { description: "`cannot_cancel_dispatched` — dispatched orders cannot be cancelled" }
+
+  /orders/{orderId}/amend:
+    post:
+      tags: [orders]
+      summary: Amend a confirmed pre-packed order with reason and atomic reallocation (permission order.amend, store-filtered)
+      parameters:
+        - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrderAmendIn' }
+      responses:
+        '200': { description: Amended, content: { application/json: { schema: { $ref: '#/components/schemas/OrderDetail' } } } }
+        '400': { description: "`validation_failed` (`reason: required`, `reason: too_long`, `delivery_fee: invalid`, `delivery_fee: not_whole`, `discount_amount: invalid`, `discount_amount: not_whole`, `lines: required`, `lines: too_many`, `quantity: invalid`, `unit_price: invalid`, `unit_price: not_whole`, `custom_description: required`, `owning_store_id: required`, `variant_id: required`)" }
+        '403': { description: "`forbidden` — missing order.amend" }
+        '404': { description: "`not_found` — unknown or out-of-scope order" }
+        '409': { description: "`order_not_amendable` or `insufficient_stock` or `variant_archived` — amendment refused" }
+        '503': { description: "`try_again` — lock timeout or deadlock" }
+
+components:
+  schemas:
+    Money: { type: string, pattern: '^[0-9]{1,16}(\.[0-9]{1,2})?$' }
+    Currency: { type: string, enum: [USD, LBP] }
+    SourceChannel: { type: string, enum: [whatsapp, instagram, facebook, phone, in_person, other] }
+    CustomerIn:
+      type: object
+      required: [name, phone]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        phone: { type: string, minLength: 1, maxLength: 32 }
+        address_line: { type: [string, 'null'], maxLength: 300 }
+        area: { type: [string, 'null'], maxLength: 120 }
+        landmark: { type: [string, 'null'], maxLength: 200 }
+        notes: { type: [string, 'null'], maxLength: 500 }
+    CustomerPatch:
+      type: object
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        phone: { type: string, minLength: 1, maxLength: 32 }
+        address_line: { type: [string, 'null'], maxLength: 300 }
+        area: { type: [string, 'null'], maxLength: 120 }
+        landmark: { type: [string, 'null'], maxLength: 200 }
+        notes: { type: [string, 'null'], maxLength: 500 }
+    Customer:
+      type: object
+      required: [id, name, phone, address_line, area, landmark, notes, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        phone: { type: string }
+        address_line: { type: [string, 'null'] }
+        area: { type: [string, 'null'] }
+        landmark: { type: [string, 'null'] }
+        notes: { type: [string, 'null'] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    CustomerList:
+      type: object
+      required: [customers]
+      properties:
+        customers:
+          type: array
+          items: { $ref: '#/components/schemas/Customer' }
+    OrderLineIn:
+      type: object
+      required: [owning_store_id, quantity]
+      properties:
+        owning_store_id: { type: string, format: uuid }
+        is_custom: { type: boolean, default: false }
+        variant_id: { type: [string, 'null'], format: uuid }
+        custom_description: { type: [string, 'null'], maxLength: 200 }
+        unit_price: { $ref: '#/components/schemas/Money' }
+        quantity: { type: integer, minimum: 1, maximum: 1000000 }
+    OrderDraftIn:
+      type: object
+      required: [source_store_id]
+      properties:
+        source_store_id: { type: string, format: uuid }
+        source_channel: { $ref: '#/components/schemas/SourceChannel' }
+        customer_id: { type: [string, 'null'], format: uuid }
+        customer_name: { type: [string, 'null'], maxLength: 120 }
+        customer_phone: { type: [string, 'null'], maxLength: 32 }
+        delivery_address: { type: [string, 'null'], maxLength: 300 }
+        delivery_area: { type: [string, 'null'], maxLength: 120 }
+        delivery_landmark: { type: [string, 'null'], maxLength: 200 }
+        delivery_notes: { type: [string, 'null'], maxLength: 500 }
+        currency: { $ref: '#/components/schemas/Currency' }
+        delivery_fee: { $ref: '#/components/schemas/Money' }
+        discount_amount: { $ref: '#/components/schemas/Money' }
+        notes: { type: [string, 'null'], maxLength: 500 }
+        lines:
+          type: array
+          items: { $ref: '#/components/schemas/OrderLineIn' }
+    OrderDraftPatch:
+      type: object
+      properties:
+        version: { type: integer, minimum: 1 }
+        source_store_id: { type: string, format: uuid }
+        source_channel: { $ref: '#/components/schemas/SourceChannel' }
+        customer_id: { type: [string, 'null'], format: uuid }
+        customer_name: { type: [string, 'null'], maxLength: 120 }
+        customer_phone: { type: [string, 'null'], maxLength: 32 }
+        delivery_address: { type: [string, 'null'], maxLength: 300 }
+        delivery_area: { type: [string, 'null'], maxLength: 120 }
+        delivery_landmark: { type: [string, 'null'], maxLength: 200 }
+        delivery_notes: { type: [string, 'null'], maxLength: 500 }
+        currency: { $ref: '#/components/schemas/Currency' }
+        delivery_fee: { $ref: '#/components/schemas/Money' }
+        discount_amount: { $ref: '#/components/schemas/Money' }
+        notes: { type: [string, 'null'], maxLength: 500 }
+        lines:
+          type: array
+          items: { $ref: '#/components/schemas/OrderLineIn' }
+    OrderAmendIn:
+      type: object
+      required: [reason]
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 500 }
+        delivery_address: { type: [string, 'null'], maxLength: 300 }
+        delivery_area: { type: [string, 'null'], maxLength: 120 }
+        delivery_landmark: { type: [string, 'null'], maxLength: 200 }
+        delivery_notes: { type: [string, 'null'], maxLength: 500 }
+        delivery_fee: { $ref: '#/components/schemas/Money' }
+        discount_amount: { $ref: '#/components/schemas/Money' }
+        notes: { type: [string, 'null'], maxLength: 500 }
+        lines:
+          type: array
+          items: { $ref: '#/components/schemas/OrderLineIn' }
+    OrderLine:
+      type: object
+      required: [id, position, owning_store_id, owning_store_name, is_custom, quantity, unit_price, line_total]
+      properties:
+        id: { type: string, format: uuid }
+        position: { type: integer }
+        owning_store_id: { type: string, format: uuid }
+        owning_store_name: { type: string }
+        is_custom: { type: boolean }
+        product_id: { type: [string, 'null'], format: uuid }
+        variant_id: { type: [string, 'null'], format: uuid }
+        inventory_item_id: { type: [string, 'null'], format: uuid }
+        sku: { type: [string, 'null'] }
+        title_en: { type: [string, 'null'] }
+        title_ar: { type: [string, 'null'] }
+        variant_label: { type: [string, 'null'] }
+        custom_description: { type: [string, 'null'] }
+        photo_id: { type: [string, 'null'], format: uuid }
+        quantity: { type: integer }
+        unit_price: { $ref: '#/components/schemas/Money' }
+        line_total: { $ref: '#/components/schemas/Money' }
+        available_stock: { type: [integer, 'null'] }
+        stock_warning: { type: boolean }
+    OrderAmendment:
+      type: object
+      required: [id, reason, changes, actor_user_id, actor_name, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        reason: { type: string }
+        changes: { type: object }
+        actor_user_id: { type: string, format: uuid }
+        actor_name: { type: string }
+        created_at: { type: string, format: date-time }
+    OrderSummary:
+      type: object
+      required:
+        - id
+        - order_number
+        - source_channel
+        - source_store_id
+        - source_store_name
+        - sales_status
+        - fulfillment_status
+        - delivery_status
+        - payment_status
+        - integration_sync_status
+        - currency
+        - subtotal
+        - delivery_fee
+        - discount_amount
+        - total_cod
+        - line_count
+        - store_count
+        - created_at
+        - updated_at
+      properties:
+        id: { type: string, format: uuid }
+        order_number: { type: string }
+        customer_id: { type: [string, 'null'], format: uuid }
+        customer_name: { type: [string, 'null'] }
+        customer_phone: { type: [string, 'null'] }
+        source_channel: { $ref: '#/components/schemas/SourceChannel' }
+        source_store_id: { type: string, format: uuid }
+        source_store_name: { type: string }
+        sales_status: { type: string, enum: [draft, confirmed, cancelled] }
+        fulfillment_status: { type: [string, 'null'], enum: [pending_pick, picking, packed, dispatched, exception, null] }
+        delivery_status: { type: [string, 'null'], enum: [not_assigned, with_courier, delivered, failed, rescheduled, returning, returned, lost, null] }
+        payment_status: { type: [string, 'null'], enum: [not_collected, collected_by_courier, partially_remitted, settled, null] }
+        integration_sync_status: { type: string, enum: [not_required, pending, synced, retrying, recovery_required] }
+        currency: { $ref: '#/components/schemas/Currency' }
+        subtotal: { $ref: '#/components/schemas/Money' }
+        delivery_fee: { $ref: '#/components/schemas/Money' }
+        discount_amount: { $ref: '#/components/schemas/Money' }
+        total_cod: { $ref: '#/components/schemas/Money' }
+        line_count: { type: integer }
+        store_count: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        confirmed_at: { type: [string, 'null'], format: date-time }
+    OrderDetail:
+      allOf:
+        - $ref: '#/components/schemas/OrderSummary'
+        - type: object
+          required: [version, delivery_address, delivery_area, delivery_landmark, delivery_notes, notes, cancel_reason, allocation_id, lines, amendments]
+          properties:
+            version: { type: integer }
+            delivery_address: { type: [string, 'null'] }
+            delivery_area: { type: [string, 'null'] }
+            delivery_landmark: { type: [string, 'null'] }
+            delivery_notes: { type: [string, 'null'] }
+            notes: { type: [string, 'null'] }
+            cancel_reason: { type: [string, 'null'] }
+            allocation_id: { type: [string, 'null'], format: uuid }
+            lines:
+              type: array
+              items: { $ref: '#/components/schemas/OrderLine' }
+            amendments:
+              type: array
+              items: { $ref: '#/components/schemas/OrderAmendment' }
+    OrderList:
+      type: object
+      required: [orders]
+      properties:
+        orders:
+          type: array
+          items: { $ref: '#/components/schemas/OrderSummary' }
