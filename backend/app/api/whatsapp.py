@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -220,6 +221,7 @@ def send_message(conversation_id: uuid.UUID) -> ResponseReturnValue:
                 template_name=tpl,
                 order_id=order_id,
                 secret_key=_secret_key(),
+                allow_sandbox=current_app.config["BOS_CONFIG"].environment == "development",
             )
         return mid, (jsonify(msg), 201)
 
@@ -232,6 +234,8 @@ def send_message(conversation_id: uuid.UUID) -> ResponseReturnValue:
 @bp.post("/chat/conversations/<uuid:conversation_id>/simulate-inbound")
 @require("chat.send", store_filtered=True)
 def simulate_inbound(conversation_id: uuid.UUID) -> ResponseReturnValue:
+    if current_app.config["BOS_CONFIG"].environment != "development":
+        raise ApiError(404, "not_found", "Not found")
     body = json_body()
     raw_text = body.get("body")
     msg_body = raw_text.strip() if isinstance(raw_text, str) else ""
@@ -275,6 +279,13 @@ def verify_webhook() -> ResponseReturnValue:
 @bp.post("/webhooks/whatsapp")
 @public
 def receive_webhook() -> ResponseReturnValue:
+    secret: str = current_app.config["BOS_CONFIG"].whatsapp_app_secret
+    signature = request.headers.get("X-Hub-Signature-256", "")
+    if not secret or not signature.startswith("sha256="):
+        raise ApiError(403, "forbidden", "Invalid webhook signature")
+    expected = "sha256=" + hmac.digest(secret.encode("utf-8"), request.get_data(), "sha256").hex()
+    if not hmac.compare_digest(expected.encode("ascii"), signature.encode("utf-8")):
+        raise ApiError(403, "forbidden", "Invalid webhook signature")
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify({"processed": 0}), 200

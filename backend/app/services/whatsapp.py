@@ -455,6 +455,7 @@ def send_message(
     template_name: str | None = None,
     order_id: uuid.UUID | None = None,
     secret_key: str,
+    allow_sandbox: bool = False,
 ) -> tuple[uuid.UUID, dict[str, Any]]:
     conv = db.execute(
         text(
@@ -488,11 +489,10 @@ def send_message(
     delivery_status = "sent"
     err_msg: str | None = None
 
-    if (
-        conv.phone_number_id
-        and conv.access_token_encrypted
-        and not str(conv.phone_number_id).startswith("sandbox")
-    ):
+    sandbox = str(conv.phone_number_id or "").startswith("sandbox")
+    if sandbox and allow_sandbox:
+        ext_id = f"sandbox-{uuid.uuid4().hex[:16]}"
+    elif conv.phone_number_id and conv.access_token_encrypted and not sandbox:
         token = decrypt_token(conv.access_token_encrypted, secret_key)
         ext_id, delivery_status, err_msg = _dispatch_to_meta_cloud_api(
             phone_number_id=str(conv.phone_number_id),
@@ -503,7 +503,7 @@ def send_message(
             template_name=template_name,
         )
     else:
-        ext_id = f"sandbox-{uuid.uuid4().hex[:16]}"
+        raise OrderConflict("whatsapp_not_connected", "The WhatsApp connection is incomplete")
 
     mid = uuid.uuid4()
     row = db.execute(

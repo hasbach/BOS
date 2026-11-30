@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from typing import Any
 
-import pytest
 from flask.testing import FlaskClient
 
+from tests.dbsupport import TwoTenants
 from tests.isolation.coverage import covers
+from tests.isolation.order_workflow import create_draft, draft_data
 
 CUSTOMERS = "/api/v1/customers"
 CUSTOMER = "/api/v1/customers/<uuid:customer_id>"
@@ -75,8 +77,49 @@ def test_m2_missing_permission_refused(client: FlaskClient, two_tenants: Any) ->
 @covers("POST", ORDER_CONFIRM, "cross_store")
 @covers("POST", ORDER_CANCEL, "cross_store")
 @covers("POST", ORDER_AMEND, "cross_store")
-@pytest.mark.usefixtures("two_tenants")
-def test_m2_cross_tenant_and_cross_store_isolation(client: FlaskClient) -> None:
-    # Covered by RLS (0004_sales_orders) + store_filtered=True scope checks in orders service.
-    resp = client.get(ORDERS)
-    assert resp.status_code == 401
+def test_m2_cross_tenant_and_cross_store_isolation(
+    user_client: Callable[[uuid.UUID, uuid.UUID], FlaskClient],
+    fresh_staffed_tenants: TwoTenants,
+) -> None:
+    a, b = fresh_staffed_tenants.a, fresh_staffed_tenants.b
+    owner_a = user_client(a.user_id, a.tenant_id)
+    owner_b = user_client(b.user_id, b.tenant_id)
+    limited = user_client(a.user("sales_limited"), a.tenant_id)
+    local = create_draft(owner_a, a.store_id)
+    other_store = create_draft(owner_a, a.second_store_id)
+    other_tenant = create_draft(owner_b, b.store_id)
+
+    for client, hidden, store in (
+        (owner_a, other_tenant, b.store_id),
+        (limited, other_store, a.second_store_id),
+    ):
+        listing = client.get(ORDERS)
+        assert listing.status_code == 200
+        assert local in {item["id"] for item in listing.get_json()["orders"]}
+        assert hidden not in {item["id"] for item in listing.get_json()["orders"]}
+        assert client.post(ORDERS, headers=CSRF, json=draft_data(store)).status_code == 404
+        for method, suffix, body in (
+            ("GET", "", None),
+            ("PATCH", "", {"notes": "Forbidden edit"}),
+            ("DELETE", "", None),
+            ("POST", "/confirm", {}),
+            ("POST", "/cancel", {"reason": "Forbidden cancellation"}),
+            ("POST", "/amend", {"reason": "Forbidden amendment", "notes": "Forbidden edit"}),
+        ):
+            result = client.open(
+                f"{ORDERS}/{hidden}{suffix}", method=method, headers=CSRF, json=body
+            )
+            assert result.status_code == 404, result.get_json()
+
+    customer = {"name": "Tenant B customer", "phone": "+96170123457"}
+    created = owner_b.post(CUSTOMERS, headers=CSRF, json=customer)
+    assert created.status_code == 201
+    customer_id = created.get_json()["id"]
+    url = f"{CUSTOMERS}/{customer_id}"
+    listing = owner_a.get(CUSTOMERS)
+    assert listing.status_code == 200
+    assert customer_id not in {row["id"] for row in listing.get_json()["customers"]}
+    assert owner_a.get(url).status_code == 404
+    assert owner_a.patch(url, headers=CSRF, json={"name": "Forbidden edit"}).status_code == 404
+    assert owner_a.post(CUSTOMERS, headers=CSRF, json=customer).status_code == 201
+    assert owner_b.get(url).get_json()["name"] == customer["name"]

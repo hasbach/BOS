@@ -55,6 +55,7 @@ FORBIDDEN_PORTS = {8000}
 # Passed through to the API and its commands unchanged.
 PASS_THROUGH = (
     "BOS_SECRET_KEY",
+    "BOS_WHATSAPP_APP_SECRET",
     "BOS_OPERATOR_EMAILS",
     "BOS_OPERATOR_PASSWORD",
     "BOS_DEMO_PASSWORD",

@@ -280,24 +280,26 @@ export function InboxWorkspace() {
               </div>
             </Card>
 
-            <Card>
-              <strong className={styles.meta}>{t("simulateInbound")}</strong>
-              <div className={styles.stack} style={{ marginTop: 6 }}>
-                <Field
-                  label={t("simulatePlaceholder")}
-                  value={simText}
-                  onChange={(e) => setSimText(e.target.value)}
-                />
-                <Button
-                  variant="ghost"
-                  size="small"
-                  onClick={() => void handleSimulateInbound()}
-                  disabled={busy || !simText.trim()}
-                >
-                  {t("simulateSend")}
-                </Button>
-              </div>
-            </Card>
+            {process.env.NODE_ENV === "development" && (
+              <Card>
+                <strong className={styles.meta}>{t("simulateInbound")}</strong>
+                <div className={styles.stack} style={{ marginTop: 6 }}>
+                  <Field
+                    label={t("simulatePlaceholder")}
+                    value={simText}
+                    onChange={(e) => setSimText(e.target.value)}
+                  />
+                  <Button
+                    variant="ghost"
+                    size="small"
+                    onClick={() => void handleSimulateInbound()}
+                    disabled={busy || !simText.trim()}
+                  >
+                    {t("simulateSend")}
+                  </Button>
+                </div>
+              </Card>
+            )}
           </div>
         </ScreenBody>
       </Screen>
@@ -462,9 +464,11 @@ export function InboxWorkspace() {
                   <Button onClick={() => void handleSaveConnection(false)} disabled={busy}>
                     {t("saveConnection")}
                   </Button>
-                  <Button variant="ghost" onClick={() => void handleSaveConnection(true)} disabled={busy}>
-                    {t("enableSandbox")}
-                  </Button>
+                  {process.env.NODE_ENV === "development" && (
+                    <Button variant="ghost" onClick={() => void handleSaveConnection(true)} disabled={busy}>
+                      {t("enableSandbox")}
+                    </Button>
+                  )}
                 </div>
               </Card>
             </>

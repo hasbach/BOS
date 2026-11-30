@@ -1,6 +1,6 @@
 """The life of one ``/api/v1`` request (T026, constitution Principle I).
 
-1. State-changing methods must carry the CSRF header (403 ``csrf_required``).
+1. Browser writes must carry the CSRF header (403 ``csrf_required``).
 2. The view's declared policy is read (``app.core.permissions``). A view without one never
    runs. ``@public`` views get no session and no request transaction.
 3. The session cookie is resolved to a server-side session (``app.core.sessions``).
@@ -251,7 +251,8 @@ def _before() -> None:
     rule = request.url_rule
     if rule is None:
         return  # unknown URL or method: Flask answers 404 / 405 with the usual envelope
-    if not csrf_ok(request.method, request.headers):
+    # Meta authenticates this endpoint with a signature over the raw request body.
+    if rule.endpoint != "whatsapp.receive_webhook" and not csrf_ok(request.method, request.headers):
         raise ApiError(403, "csrf_required", "Missing X-BOS-CSRF header")
     policy = policy_of(current_app.view_functions.get(rule.endpoint))
     if policy is None:

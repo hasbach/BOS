@@ -91,6 +91,7 @@ read this one file.
 | `BOS_SECRET_KEY` | Long random string required by Flask, at least 32 characters. The API refuses to start without it, or (outside the tests) with a shorter or `CHANGE_ME...` value. |
 | `BOS_PUBLIC_BASE_URL` | Public address of the web app. The API puts it in activation and password-reset links, so it must be the address users actually open. |
 | `BOS_COOKIE_SECURE` | `true` by default in code; set `false` only for local `http` development, otherwise sign-in cookies are not sent over plain http. |
+| `BOS_WHATSAPP_APP_SECRET` | Meta App Secret for the app delivering WhatsApp webhooks. Required for webhook POSTs. The GET verification challenge still uses the store's webhook verify token. |
 | `BOS_OPERATOR_EMAILS` | Comma-separated allow-list of Beta staff emails that may be operators. |
 | `BOS_SMTP_HOST`, `BOS_SMTP_PORT`, `BOS_SMTP_USER`, `BOS_SMTP_PASSWORD`, `BOS_SMTP_FROM` | Outgoing mail for password-reset links and invitation codes. Compose points at the Mailpit container (`mail:1025`). |
 | `BOS_ENVIRONMENT` | `development`, `staging` or `production`; unset means `production`, so forgetting it keeps the strict start-up checks on. `scripts/local_api.py` and the Compose `api` service set `development`. Outside the test suite the API refuses to start with a `BOS_SECRET_KEY` shorter than 32 characters or still starting with `CHANGE_ME`, and with `BOS_MAIL_OUTBOX_DIR` set anywhere but `development`. |

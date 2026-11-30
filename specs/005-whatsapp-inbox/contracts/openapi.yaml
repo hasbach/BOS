@@ -73,7 +73,7 @@ paths:
   /chat/conversations/{conversationId}/simulate-inbound:
     post:
       tags: [chat]
-      summary: Simulate an inbound customer WhatsApp message in development/testing (permission chat.send, store-filtered)
+      summary: Simulate an inbound customer WhatsApp message in development (permission chat.send, store-filtered)
       parameters:
         - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
@@ -91,6 +91,9 @@ paths:
         '403': { description: "`forbidden` — invalid verify token" }
     post:
       tags: [webhooks]
-      summary: Official Meta WhatsApp Cloud API inbound message and status webhook (public, idempotent)
+      summary: Official Meta WhatsApp Cloud API inbound message and status webhook (signed, idempotent)
+      parameters:
+        - { name: X-Hub-Signature-256, in: header, required: true, schema: { type: string } }
       responses:
         '200': { description: Accepted }
+        '403': { description: "`forbidden` - missing or invalid webhook signature, or app secret not configured" }

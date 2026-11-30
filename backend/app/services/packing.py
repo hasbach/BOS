@@ -83,19 +83,25 @@ def _ensure_pick_task(
     existing = db.execute(
         text("SELECT id FROM pick_tasks WHERE order_id = :oid"), {"oid": order_id}
     ).scalar_one_or_none()
-    if existing is not None:
-        return uuid.UUID(str(existing))
-    task_id = uuid.uuid4()
-    db.execute(
-        text(
-            "INSERT INTO pick_tasks (id, tenant_id, order_id, status, assigned_user_id) "
-            "VALUES (:id, :tid, :oid, 'picking', :uid)"
-        ),
-        {"id": task_id, "tid": tenant_id, "oid": order_id, "uid": user_id},
-    )
+    task_id = uuid.UUID(str(existing)) if existing is not None else uuid.uuid4()
+    if existing is None:
+        db.execute(
+            text(
+                "INSERT INTO pick_tasks (id, tenant_id, order_id, status, assigned_user_id) "
+                "VALUES (:id, :tid, :oid, 'picking', :uid)"
+            ),
+            {"id": task_id, "tid": tenant_id, "oid": order_id, "uid": user_id},
+        )
+    # Amendments replace order lines and cascade-delete their checklist rows.
     order_lines = db.execute(
-        text("SELECT id, quantity FROM order_lines WHERE order_id = :oid ORDER BY position"),
-        {"oid": order_id},
+        text(
+            "SELECT ol.id, ol.quantity FROM order_lines ol "
+            "WHERE ol.order_id = :oid AND NOT EXISTS ("
+            "SELECT 1 FROM pick_task_lines ptl "
+            "WHERE ptl.pick_task_id = :ptid AND ptl.order_line_id = ol.id) "
+            "ORDER BY ol.position"
+        ),
+        {"oid": order_id, "ptid": task_id},
     )
     for ol in order_lines:
         db.execute(

@@ -33,6 +33,7 @@ const ROUTES = [
   "/ops/new",
   "",
   "/sales",
+  "/sales/inbox",
   "/packing",
   "/delivery",
   "/orders",

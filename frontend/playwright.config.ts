@@ -13,7 +13,6 @@ const RELAY_PORT = Number(process.env.BOS_E2E_RELAY_PORT ?? 5180);
 const WEB_ORIGIN = `http://127.0.0.1:${WEB_PORT}`;
 const channel = process.env.BOS_E2E_BROWSER === "chrome" ? "chrome" : "msedge";
 
-const uv = join(process.env.USERPROFILE ?? "", ".local", "bin", "uv.exe");
 const nextBin = join("node_modules", "next", "dist", "bin", "next");
 const next = `"${process.execPath}" ${nextBin}`;
 // A production build avoids on-demand compilation timeouts on slower Windows disks.
@@ -46,7 +45,7 @@ export default defineConfig({
   webServer: [
     {
       // Links the API builds (activation, reset) point at the web server used by the tests.
-      command: `"${uv}" run python scripts/local_api.py serve --port ${API_PORT} --public-base-url ${WEB_ORIGIN}`,
+      command: `uv run python scripts/local_api.py serve --port ${API_PORT} --public-base-url ${WEB_ORIGIN}`,
       cwd: "../backend",
       url: `http://127.0.0.1:${API_PORT}/api/v1/health`,
       // An API that is already running (for example the one behind the development server) is

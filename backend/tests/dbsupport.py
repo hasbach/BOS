@@ -53,6 +53,21 @@ CATALOG_TABLES = [
 ]
 
 ALL_TABLES = [
+    "whatsapp_messages",
+    "whatsapp_conversations",
+    "whatsapp_connections",
+    "order_returns",
+    "settlement_entries",
+    "shipment_events",
+    "shipments",
+    "couriers",
+    "pick_task_lines",
+    "pick_tasks",
+    "order_amendments",
+    "order_lines",
+    "orders",
+    "tenant_order_counters",
+    "customers",
     *reversed(CATALOG_TABLES),
     "audit_entries",
     "idempotency_keys",

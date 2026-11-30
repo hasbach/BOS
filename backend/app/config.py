@@ -87,6 +87,7 @@ class Config:
     mail_outbox_dir: str = ""
     # development | staging | production (BOS_ENVIRONMENT; unset = production).
     environment: str = "production"
+    whatsapp_app_secret: str = field(default="", repr=False)
 
     @classmethod
     def from_env(cls, *, testing: bool = False) -> Config:
@@ -130,4 +131,5 @@ class Config:
             trusted_proxy_hops=_hops("BOS_TRUSTED_PROXY_HOPS"),
             mail_outbox_dir=mail_outbox_dir,
             environment=environment,
+            whatsapp_app_secret=os.environ.get("BOS_WHATSAPP_APP_SECRET", "").strip(),
         )

@@ -130,18 +130,22 @@ def test_code_defines_no_permission_that_is_not_in_the_contract() -> None:
 
 
 def test_store_scoped_permissions_match_the_contract() -> None:
-    assert CONTRACT_STORE_SCOPED == STORE_SCOPED == {
-        "store.view",
-        "catalog.view",
-        "order.create",
-        "order.confirm",
-        "order.cancel",
-        "order.amend",
-        "packing.work",
-        "dispatch.work",
-        "chat.view",
-        "chat.send",
-    }
+    assert (
+        CONTRACT_STORE_SCOPED
+        == STORE_SCOPED
+        == {
+            "store.view",
+            "catalog.view",
+            "order.create",
+            "order.confirm",
+            "order.cancel",
+            "order.amend",
+            "packing.work",
+            "dispatch.work",
+            "chat.view",
+            "chat.send",
+        }
+    )
 
 
 def test_permissions_are_the_union_of_roles() -> None:

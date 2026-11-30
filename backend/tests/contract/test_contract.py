@@ -111,7 +111,7 @@ def test_a_response_that_differs_from_the_contract_fails(status: int, body: dict
 
 
 def test_each_path_is_checked_against_the_feature_that_defines_it() -> None:
-    m0, m1 = OPENAPI_CONTRACTS
+    m0, m1, m2, m3, m35 = OPENAPI_CONTRACTS
     assert m0.parent.parent.name == "001-platform-foundation"
     assert m1.parent.parent.name == "002-native-catalog-inventory"
 
@@ -121,6 +121,9 @@ def test_each_path_is_checked_against_the_feature_that_defines_it() -> None:
     assert openapi_contract_for("/api/v1/business") == m0
     assert openapi_contract_for("/api/v1/catalog/products") == m1
     assert openapi_contract_for(f"/api/v1/catalog/photos/{uuid.uuid4()}/thumb") == m1
+    assert openapi_contract_for("/api/v1/orders") == m2
+    assert openapi_contract_for("/api/v1/packing/queue") == m3
+    assert openapi_contract_for("/api/v1/webhooks/whatsapp") == m35
     assert openapi_contract_for("/api/v1/catalog/products/x/y/z") is None
     assert openapi_contract_for("/api/v1/nowhere") is None
 

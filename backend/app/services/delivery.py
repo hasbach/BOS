@@ -435,7 +435,8 @@ def update_shipment_status(
         },
     )
 
-    if new_status == "delivered" and prev_status != "delivered":
+    # The original delivery timestamp survives status corrections and retries.
+    if new_status == "delivered" and sh.delivered_at is None:
         # Delivered => COD collected by courier, NOT settled to merchant!
         db.execute(
             text(
@@ -646,6 +647,15 @@ def record_settlement(
     if courier is None:
         raise NotFound("courier", courier_id)
 
+    if (
+        order_id is not None
+        and db.execute(
+            text("SELECT id FROM orders WHERE id = :id"), {"id": order_id}
+        ).scalar_one_or_none()
+        is None
+    ):
+        raise NotFound("order", order_id)
+
     eid = uuid.uuid4()
     row = db.execute(
         text(
@@ -820,8 +830,7 @@ def inspect_return(
                         "actor_type": "user",
                         "actor_id": actor.user_id,
                         "note": (
-                            f"Restocked from return {ret.order_number}: "
-                            f"{notes or 'inspected OK'}"
+                            f"Restocked from return {ret.order_number}: {notes or 'inspected OK'}"
                         ),
                         "request_key": f"return:{return_id}:restock",
                     },
