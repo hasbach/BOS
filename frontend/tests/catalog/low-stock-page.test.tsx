@@ -401,7 +401,7 @@ it("renders the localized Sales shortcut on the server and sends only count and 
   const calls = catalogApi(() => reply(200, firstPage));
   renderMe(element, arabicOwner, "ar");
   expect(screen.getByRole("link", { name: /5 متغيّرات مخزونها منخفض أو نافد/ })).toHaveTextContent("جينز أزرق 32، قميص أبيض 32");
-  expect(calls).toHaveLength(0);
+  expect(lowQueries(calls)).toEqual([]);
 });
 
 it("does not fetch a shortcut for a session that cannot open the Sales tab", async () => {
@@ -416,8 +416,8 @@ it("does not retry a successful empty shortcut from the browser", async () => {
   const calls = catalogApi(() => reply(200, firstPage));
   renderMe(element, owner);
   expect(screen.queryByText("Needs attention")).not.toBeInTheDocument();
-  expect(screen.getByText("Coming soon")).toBeInTheDocument();
-  expect(calls).toHaveLength(0);
+  expect(screen.getByText("Save draft")).toBeInTheDocument();
+  expect(lowQueries(calls)).toEqual([]);
 });
 
 it("silently falls back to the browser shortcut after an unsuccessful server read", async () => {

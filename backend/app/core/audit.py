@@ -76,6 +76,17 @@ EVENTS: frozenset[str] = frozenset(
         "order.confirmed",
         "order.cancelled",
         "order.amended",
+        # M3: packing, delivery, COD settlements, returns
+        "packing.started",
+        "packing.exception_flagged",
+        "packing.packed",
+        "courier.created",
+        "courier.updated",
+        "shipment.dispatched",
+        "shipment.status_updated",
+        "settlement.recorded",
+        "return.quarantined",
+        "return.inspected",
     }
 )
 

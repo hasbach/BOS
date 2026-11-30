@@ -50,11 +50,12 @@ _GRANTS: dict[str, frozenset[Role]] = {
     "order.confirm": _SELLING,
     "order.cancel": _SELLING,
     "order.amend": _SELLING,
-    # --- Reserved for later milestones: defined now, not exercised yet ---
+    # --- M3: enforced now (packing, delivery, COD, reports) ---
     "packing.work": _PACKING,
     "dispatch.work": _DISPATCH,
     "settlement.manage": _DISPATCH,
     "reports.view": _MANAGEMENT,
+    # --- Reserved for later milestones: defined now, not exercised yet ---
     "chat.view": _SELLING,
     "chat.send": _SELLING,
     "integration.manage": _OWNER,
@@ -65,7 +66,7 @@ ROLE_PERMISSIONS: dict[Role, frozenset[str]] = {
 }
 
 # Permissions that additionally require the action to concern one of the user's stores.
-# ``catalog.view`` (M1) and M2 order permissions are scoped through the data.
+# ``catalog.view`` (M1), M2 order permissions, and M3 packing/dispatch are scoped through data.
 STORE_SCOPED: frozenset[str] = frozenset(
     {
         "store.view",
@@ -74,6 +75,8 @@ STORE_SCOPED: frozenset[str] = frozenset(
         "order.confirm",
         "order.cancel",
         "order.amend",
+        "packing.work",
+        "dispatch.work",
     }
 )
 

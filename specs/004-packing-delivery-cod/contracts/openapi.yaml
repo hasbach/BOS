@@ -1,0 +1,217 @@
+openapi: 3.1.0
+info:
+  title: BOS API — Packing, Delivery, COD & Reports (M3)
+  version: 0.1.0
+  description: |
+    Contract for milestone M3: mobile packing queue and picklists, courier directory,
+    consolidated shipments, manifests, delivery tracking, immutable COD settlement ledger,
+    returns quarantine/inspection, and basic KPI reports.
+servers:
+  - url: /api/v1
+
+tags:
+  - name: packing
+  - name: delivery
+  - name: settlements
+  - name: returns
+  - name: reports
+
+paths:
+  /packing/queue:
+    get:
+      tags: [packing]
+      summary: List confirmed orders awaiting or in packing (permission packing.work, store-filtered)
+      responses:
+        '200': { description: OK }
+        '403': { description: "`forbidden` — missing packing.work" }
+
+  /packing/orders/{orderId}:
+    get:
+      tags: [packing]
+      summary: Get combined-store picklist for one order (permission packing.work, store-filtered)
+      parameters:
+        - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: OK }
+        '403': { description: "`forbidden`" }
+        '404': { description: "`not_found`" }
+
+  /packing/orders/{orderId}/start:
+    post:
+      tags: [packing]
+      summary: Start or resume picking an order (permission packing.work, store-filtered)
+      parameters:
+        - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: OK }
+        '403': { description: "`forbidden`" }
+        '404': { description: "`not_found`" }
+        '409': { description: "`order_not_packable` — order must be confirmed and not yet packed" }
+
+  /packing/orders/{orderId}/check-line:
+    post:
+      tags: [packing]
+      summary: Record picked quantity for a picklist line (permission packing.work, store-filtered)
+      parameters:
+        - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: OK }
+        '400': { description: "`validation_failed` (`order_line_id: required`, `picked_quantity: invalid`)" }
+        '403': { description: "`forbidden`" }
+        '404': { description: "`not_found`" }
+        '409': { description: "`order_not_packable`" }
+
+  /packing/orders/{orderId}/exception:
+    post:
+      tags: [packing]
+      summary: Flag a missing or wrong stock exception for manager review (permission packing.work, store-filtered)
+      parameters:
+        - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: OK }
+        '400': { description: "`validation_failed` (`note: required`, `note: too_long`)" }
+        '403': { description: "`forbidden`" }
+        '404': { description: "`not_found`" }
+        '409': { description: "`order_not_packable`" }
+
+  /packing/orders/{orderId}/pack:
+    post:
+      tags: [packing]
+      summary: Mark order packed after verifying all quantities or documented override (permission packing.work, store-filtered)
+      parameters:
+        - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: OK }
+        '403': { description: "`forbidden`" }
+        '404': { description: "`not_found`" }
+        '409': { description: "`pick_incomplete` or `order_not_packable` — verify all quantities or supply override_reason" }
+
+  /couriers:
+    get:
+      tags: [delivery]
+      summary: List couriers (permission dispatch.work)
+      responses:
+        '200': { description: OK }
+        '403': { description: "`forbidden`" }
+    post:
+      tags: [delivery]
+      summary: Create a courier (permission dispatch.work; Idempotent)
+      responses:
+        '201': { description: Created }
+        '400': { description: "`validation_failed` (`name: required`, `name: too_long`, `default_fee: invalid`, `currency: invalid`)" }
+        '403': { description: "`forbidden`" }
+        '409': { description: "`courier_name_in_use` or `idempotency_conflict`" }
+
+  /couriers/{courierId}:
+    patch:
+      tags: [delivery]
+      summary: Update a courier (permission dispatch.work)
+      parameters:
+        - { name: courierId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: OK }
+        '400': { description: "`validation_failed` (`name: required`, `default_fee: invalid`)" }
+        '403': { description: "`forbidden`" }
+        '404': { description: "`not_found`" }
+        '409': { description: "`courier_name_in_use`" }
+
+  /delivery/shipments:
+    get:
+      tags: [delivery]
+      summary: List shipments (permission dispatch.work, store-filtered)
+      responses:
+        '200': { description: OK }
+        '403': { description: "`forbidden`" }
+    post:
+      tags: [delivery]
+      summary: Assign courier to a packed order and dispatch (consumes stock allocation; permission dispatch.work, store-filtered; Idempotent)
+      responses:
+        '201': { description: Created }
+        '400': { description: "`validation_failed` (`order_id: required`, `courier_id: required`, `courier_fee: invalid`)" }
+        '403': { description: "`forbidden`" }
+        '404': { description: "`not_found`" }
+        '409': { description: "`order_not_packed` or `shipment_exists` or `idempotency_conflict`" }
+
+  /delivery/manifest:
+    get:
+      tags: [delivery]
+      summary: Export CSV courier handoff manifest (permission dispatch.work, store-filtered)
+      responses:
+        '200': { description: CSV manifest }
+        '403': { description: "`forbidden`" }
+
+  /delivery/shipments/{shipmentId}/status:
+    post:
+      tags: [delivery]
+      summary: Record delivery outcome on a shipment (permission dispatch.work, store-filtered)
+      parameters:
+        - { name: shipmentId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: OK }
+        '400': { description: "`validation_failed` (`status: invalid`, `note: too_long`)" }
+        '403': { description: "`forbidden`" }
+        '404': { description: "`not_found`" }
+
+  /settlements/summary:
+    get:
+      tags: [settlements]
+      summary: Per-courier COD collection, fee, remittance and receivable summary (permission settlement.manage)
+      responses:
+        '200': { description: OK }
+        '403': { description: "`forbidden`" }
+
+  /settlements/entries:
+    get:
+      tags: [settlements]
+      summary: List immutable COD settlement ledger entries (permission settlement.manage)
+      responses:
+        '200': { description: OK }
+        '403': { description: "`forbidden`" }
+
+  /settlements/remittances:
+    post:
+      tags: [settlements]
+      summary: Record a courier remittance, adjustment or dispute (permission settlement.manage; Idempotent)
+      responses:
+        '201': { description: Created }
+        '400': { description: "`validation_failed` (`courier_id: required`, `kind: invalid`, `amount: invalid`, `currency: invalid`)" }
+        '403': { description: "`forbidden`" }
+        '404': { description: "`not_found`" }
+        '409': { description: "`idempotency_conflict`" }
+
+  /returns:
+    get:
+      tags: [returns]
+      summary: List returned orders in quarantine or inspected (permission dispatch.work, store-filtered)
+      responses:
+        '200': { description: OK }
+        '403': { description: "`forbidden`" }
+
+  /returns/{returnId}/inspect:
+    post:
+      tags: [returns]
+      summary: Inspect a quarantined return and optionally restock into sellable inventory (permission stock.adjust)
+      parameters:
+        - { name: returnId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: OK }
+        '400': { description: "`validation_failed` (`action: invalid`, `notes: too_long`)" }
+        '403': { description: "`forbidden`" }
+        '404': { description: "`not_found`" }
+        '409': { description: "`return_already_inspected`" }
+
+  /reports/summary:
+    get:
+      tags: [reports]
+      summary: Order, dispatch, delivery, COD collection and remittance KPIs with per-store attribution (permission reports.view)
+      responses:
+        '200': { description: OK }
+        '403': { description: "`forbidden`" }
+
+  /reports/orders.csv:
+    get:
+      tags: [reports]
+      summary: Downloadable CSV report of orders (permission reports.view)
+      responses:
+        '200': { description: CSV report }
+        '403': { description: "`forbidden`" }

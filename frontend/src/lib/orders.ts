@@ -156,8 +156,8 @@ export async function listOrders(params?: {
   source_channel?: SourceChannel;
   limit?: number;
 }): Promise<OrderSummary[]> {
-  const res = await api.get<{ orders: OrderSummary[] }>("/orders", { query: params });
-  return res.orders;
+  const res = await api.get<{ orders?: OrderSummary[] }>("/orders", { query: params });
+  return Array.isArray(res.orders) ? res.orders : [];
 }
 
 export async function getOrder(orderId: string): Promise<OrderDetail> {

@@ -65,6 +65,7 @@ export function MoreMenu() {
   if (can("catalog.view")) business.push({ key: "catalog", href: "/more/catalog", label: t("more.catalog"), Icon: BoxIcon });
   if (can("store.view")) business.push({ key: "stores", href: "/more/stores", label: t("more.stores"), hint: t("more.storeCount", { count: me.stores.length }), Icon: StoreIcon });
   if (can("staff.view")) business.push({ key: "employees", href: "/more/employees", label: t("more.employees"), Icon: UsersIcon });
+  if (can("reports.view")) business.push({ key: "reports", href: "/more/reports", label: t("reports.title"), Icon: ClockIcon });
   if (can("settings.manage")) business.push({ key: "settings", href: "/more/settings", label: t("more.settings"), Icon: GearIcon });
   if (can("audit.view")) business.push({ key: "history", href: "/more/history", label: t("more.history"), hint: t("more.historyHint"), Icon: ClockIcon });
 

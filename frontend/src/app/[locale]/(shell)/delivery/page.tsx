@@ -5,7 +5,7 @@ import { notFound } from "next/navigation";
 import { routing } from "@/i18n/routing";
 import { titleFrom } from "@/lib/metadata";
 
-import { TabPlaceholder } from "../TabPlaceholder";
+import { DeliveryWorkspace } from "./DeliveryWorkspace";
 
 export const generateMetadata = titleFrom("tabs.delivery");
 
@@ -14,5 +14,5 @@ export default async function Page({ params }: { params: Promise<{ locale: strin
   if (!hasLocale(routing.locales, locale)) notFound();
   setRequestLocale(locale);
 
-  return <TabPlaceholder tab="delivery" />;
+  return <DeliveryWorkspace />;
 }
