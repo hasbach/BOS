@@ -53,6 +53,8 @@
     "pick_incomplete": "Verify every item quantity before marking packed, or enter an override reason.",
     "return_already_inspected": "This return has already been inspected.",
     "shipment_exists": "A shipment has already been created for this order.",
+    "whatsapp_not_connected": "This store is not connected to WhatsApp Cloud API. Use Copy or Open in WhatsApp instead.",
+    "window_expired": "The 24-hour customer service window has expired. Send an approved template instead.",
     "whatsapp_number_in_use": "This WhatsApp number is already used by another store.",
     "store_name_in_use": "A store with this name already exists.",
     "confirmation_required": "Please confirm to continue.",
@@ -1556,5 +1558,43 @@
     "byStore": "Per-store merchandise attribution",
     "noStoreData": "No confirmed store lines yet.",
     "masterCountNote": "Cross-store master orders are counted once in top-level totals."
+  },
+  "chat": {
+    "title": "WhatsApp Inbox",
+    "openInbox": "WhatsApp Inbox",
+    "tabs": {
+      "conversations": "Conversations",
+      "connections": "Cloud API Setup"
+    },
+    "newChat": "New chat",
+    "startChat": "Open chat",
+    "noConversations": "No WhatsApp conversations yet.",
+    "windowOpen": "24h window open",
+    "windowExpired": "Template required (24h expired)",
+    "notConnected": "Not connected — use Open in WhatsApp",
+    "createOrder": "Create order from this chat",
+    "backToInbox": "Inbox",
+    "messagePlaceholder": "Type a reply…",
+    "templateName": "Approved template name",
+    "send": "Send",
+    "sendTemplate": "Send approved template",
+    "simulateInbound": "Simulate customer message (local test)",
+    "simulatePlaceholder": "Type simulated customer message…",
+    "simulateSend": "Receive",
+    "phoneNumberId": "Meta Phone Number ID",
+    "wabaId": "WABA ID",
+    "accessToken": "Access token (leave blank to keep existing)",
+    "verifyToken": "Webhook verify token",
+    "coexistenceStatus": "Coexistence status",
+    "statuses": {
+      "pending": "Pending eligibility",
+      "eligible": "Eligible",
+      "not_eligible": "Not eligible (fallback only)",
+      "connected": "Connected"
+    },
+    "saveConnection": "Save connection",
+    "enableSandbox": "Enable local sandbox",
+    "connectionSaved": "WhatsApp Cloud API connection saved",
+    "tokenSaved": "Token stored encrypted"
   }
 }

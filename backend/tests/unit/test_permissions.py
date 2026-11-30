@@ -40,6 +40,7 @@ M0_CONTRACT = feature_file("001-platform-foundation", "contracts/permissions.md"
 M1_CONTRACT = feature_file("002-native-catalog-inventory", "contracts/permissions.md")
 M2_CONTRACT = feature_file("003-sales-orders", "contracts/permissions.md")
 M3_CONTRACT = feature_file("004-packing-delivery-cod", "contracts/permissions.md")
+M35_CONTRACT = feature_file("005-whatsapp-inbox", "contracts/permissions.md")
 
 
 def _table_after(contract: Path, heading: str) -> list[list[str]]:
@@ -73,19 +74,29 @@ RESERVED = {
 M1 = _contract_matrix(M1_CONTRACT, "M1 permissions (enforced now)")
 M2 = _contract_matrix(M2_CONTRACT, "M2 permissions (enforced now)")
 M3 = _contract_matrix(M3_CONTRACT, "M3 permissions (enforced now)")
-# M1, M2 and M3 rows override the same permissions' rows of M0's reserved table.
-CONTRACT = {**M0, **RESERVED, **M1, **M2, **M3}
-CONTRACT_STORE_SCOPED = {name for name, (_, scoped) in {**M0, **M1, **M2, **M3}.items() if scoped}
+M35 = _contract_matrix(M35_CONTRACT, "M3.5 permissions (enforced now)")
+# M1, M2, M3 and M3.5 rows override the same permissions' rows of M0's reserved table.
+CONTRACT = {**M0, **RESERVED, **M1, **M2, **M3, **M35}
+CONTRACT_STORE_SCOPED = {
+    name for name, (_, scoped) in {**M0, **M1, **M2, **M3, **M35}.items() if scoped
+}
 
 
 def test_contract_files_were_parsed() -> None:
-    assert PERMISSIONS_CONTRACTS == [M0_CONTRACT, M1_CONTRACT, M2_CONTRACT, M3_CONTRACT]
+    assert PERMISSIONS_CONTRACTS == [
+        M0_CONTRACT,
+        M1_CONTRACT,
+        M2_CONTRACT,
+        M3_CONTRACT,
+        M35_CONTRACT,
+    ]
     assert len(M0) == 8
     assert "staff.manage_owners" in M0
     assert "order.confirm" in RESERVED and "order.create" in RESERVED
     assert set(M1) == {"catalog.view", "catalog.manage", "stock.adjust"}
     assert set(M2) == {"order.create", "order.confirm", "order.cancel", "order.amend"}
     assert set(M3) == {"packing.work", "dispatch.work", "settlement.manage", "reports.view"}
+    assert set(M35) == {"chat.view", "chat.send"}
 
 
 def test_m1_rows_override_reserved_rows_and_change_no_grant() -> None:
@@ -128,6 +139,8 @@ def test_store_scoped_permissions_match_the_contract() -> None:
         "order.amend",
         "packing.work",
         "dispatch.work",
+        "chat.view",
+        "chat.send",
     }
 
 

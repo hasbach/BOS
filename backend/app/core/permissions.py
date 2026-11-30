@@ -55,9 +55,10 @@ _GRANTS: dict[str, frozenset[Role]] = {
     "dispatch.work": _DISPATCH,
     "settlement.manage": _DISPATCH,
     "reports.view": _MANAGEMENT,
-    # --- Reserved for later milestones: defined now, not exercised yet ---
+    # --- M3.5: enforced now (WhatsApp Cloud API inbox) ---
     "chat.view": _SELLING,
     "chat.send": _SELLING,
+    # --- Reserved for later milestones: defined now, not exercised yet ---
     "integration.manage": _OWNER,
 }
 
@@ -66,7 +67,7 @@ ROLE_PERMISSIONS: dict[Role, frozenset[str]] = {
 }
 
 # Permissions that additionally require the action to concern one of the user's stores.
-# ``catalog.view`` (M1), M2 order permissions, and M3 packing/dispatch are scoped through data.
+# ``catalog.view`` (M1), M2 order permissions, M3 packing/dispatch, and M3.5 chat are data-scoped.
 STORE_SCOPED: frozenset[str] = frozenset(
     {
         "store.view",
@@ -77,6 +78,8 @@ STORE_SCOPED: frozenset[str] = frozenset(
         "order.amend",
         "packing.work",
         "dispatch.work",
+        "chat.view",
+        "chat.send",
     }
 )
 

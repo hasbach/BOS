@@ -23,6 +23,7 @@ def register_blueprints(app: Flask) -> None:
         staff,
         stock,
         stores,
+        whatsapp,
     )
 
     for module in (
@@ -42,5 +43,6 @@ def register_blueprints(app: Flask) -> None:
         packing,
         delivery,
         reports,
+        whatsapp,
     ):
         app.register_blueprint(module.bp)

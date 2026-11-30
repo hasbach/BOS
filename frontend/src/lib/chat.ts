@@ -1,0 +1,110 @@
+// Official WhatsApp Cloud API Inbox client (M3.5).
+
+import { api } from "./api";
+
+export type CoexistenceStatus = "pending" | "eligible" | "not_eligible" | "connected";
+
+export interface WhatsAppConnection {
+  id: string | null;
+  store_id: string;
+  store_name: string;
+  display_phone: string | null;
+  phone_number_id: string | null;
+  waba_id: string | null;
+  coexistence_status: CoexistenceStatus;
+  is_active: boolean;
+  has_token: boolean;
+  has_verify_token: boolean;
+  updated_at: string | null;
+}
+
+export interface WhatsAppConversationSummary {
+  id: string;
+  store_id: string;
+  store_name: string;
+  customer_id: string | null;
+  customer_phone: string;
+  customer_name: string | null;
+  status: "open" | "closed";
+  window_open: boolean;
+  window_expires_at: string | null;
+  last_inbound_at: string | null;
+  last_message_at: string;
+  last_message_preview: string | null;
+  unread_count: number;
+  store_connected: boolean;
+}
+
+export interface WhatsAppMessage {
+  id: string;
+  direction: "inbound" | "outbound";
+  message_type: "text" | "template" | "order_confirmation";
+  body: string;
+  template_name: string | null;
+  external_message_id: string | null;
+  delivery_status: "received" | "queued" | "sent" | "delivered" | "read" | "failed";
+  error_message: string | null;
+  order_id: string | null;
+  sender_name?: string | null;
+  created_at: string;
+}
+
+export interface WhatsAppConversationDetail extends WhatsAppConversationSummary {
+  messages: WhatsAppMessage[];
+}
+
+export async function listWhatsAppConnections(): Promise<WhatsAppConnection[]> {
+  const res = await api.get<{ connections: WhatsAppConnection[] }>("/chat/connections");
+  return res.connections;
+}
+
+export async function saveWhatsAppConnection(body: {
+  store_id: string;
+  phone_number_id?: string | null;
+  waba_id?: string | null;
+  display_phone?: string | null;
+  access_token?: string | null;
+  webhook_verify_token?: string | null;
+  coexistence_status: CoexistenceStatus;
+  is_active: boolean;
+}): Promise<WhatsAppConnection> {
+  return api.put<WhatsAppConnection>("/chat/connections", body);
+}
+
+export async function listConversations(storeId?: string): Promise<WhatsAppConversationSummary[]> {
+  const res = await api.get<{ conversations: WhatsAppConversationSummary[] }>("/chat/conversations", {
+    query: { store_id: storeId || undefined },
+  });
+  return res.conversations;
+}
+
+export async function openConversation(body: {
+  store_id: string;
+  customer_phone: string;
+  customer_name?: string | null;
+}): Promise<WhatsAppConversationDetail> {
+  return api.post<WhatsAppConversationDetail>("/chat/conversations", body);
+}
+
+export async function getConversation(conversationId: string): Promise<WhatsAppConversationDetail> {
+  return api.get<WhatsAppConversationDetail>(`/chat/conversations/${conversationId}`);
+}
+
+export async function sendChatMessage(
+  conversationId: string,
+  body: {
+    message_type: "text" | "template" | "order_confirmation";
+    body: string;
+    template_name?: string | null;
+    order_id?: string | null;
+  },
+  idempotencyKey: string,
+): Promise<WhatsAppMessage> {
+  return api.post<WhatsAppMessage>(`/chat/conversations/${conversationId}/messages`, body, {
+    idempotencyKey,
+  });
+}
+
+export async function simulateInboundMessage(conversationId: string, body: string): Promise<void> {
+  await api.post(`/chat/conversations/${conversationId}/simulate-inbound`, { body });
+}

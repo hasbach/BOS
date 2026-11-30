@@ -28,6 +28,7 @@ FEATURES = (
     "002-native-catalog-inventory",
     "003-sales-orders",
     "004-packing-delivery-cod",
+    "005-whatsapp-inbox",
 )
 FEATURE_DIRS = [SPECS_DIR / feature for feature in FEATURES]
 

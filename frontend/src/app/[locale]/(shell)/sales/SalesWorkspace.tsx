@@ -13,6 +13,7 @@ import { Empty } from "@/components/Empty";
 import { Field } from "@/components/Field";
 import { Screen, ScreenBody } from "@/components/Screen";
 import { useMeStores } from "@/components/StoresProvider";
+import { Link } from "@/i18n/navigation";
 import { listProducts, getProduct } from "@/lib/catalog";
 import type { ProductSummary, Variant } from "@/lib/catalog";
 import { errorMessage } from "@/lib/errors";
@@ -58,6 +59,7 @@ const CHANNELS: SourceChannel[] = ["whatsapp", "instagram", "facebook", "phone",
 
 export function SalesWorkspace({ top }: { top?: ReactNode }) {
   const t = useTranslations("sales");
+  const tChat = useTranslations("chat");
   const tErrors = useTranslations();
   const locale = useLocale();
   const stores = useMeStores();
@@ -67,14 +69,26 @@ export function SalesWorkspace({ top }: { top?: ReactNode }) {
 
   const [drafts, setDrafts] = useState<OrderSummary[]>([]);
   const [activeOrder, setActiveOrder] = useState<OrderDetail | null>(null);
-  const [sourceStoreId, setSourceStoreId] = useState(defaultStoreId);
+  const [sourceStoreId, setSourceStoreId] = useState(() =>
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("source_store_id") || defaultStoreId
+      : defaultStoreId,
+  );
   const [sourceChannel, setSourceChannel] = useState<SourceChannel>("whatsapp");
   const [currency, setCurrency] = useState<Currency>(defaultCurrency);
 
   // Customer state
   const [customerId, setCustomerId] = useState<string | null>(null);
-  const [customerName, setCustomerName] = useState("");
-  const [customerPhone, setCustomerPhone] = useState("");
+  const [customerName, setCustomerName] = useState(() =>
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("customer_name") ?? ""
+      : "",
+  );
+  const [customerPhone, setCustomerPhone] = useState(() =>
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("customer_phone") ?? ""
+      : "",
+  );
   const [deliveryAddress, setDeliveryAddress] = useState("");
   const [deliveryArea, setDeliveryArea] = useState("");
   const [deliveryLandmark, setDeliveryLandmark] = useState("");
@@ -441,6 +455,19 @@ export function SalesWorkspace({ top }: { top?: ReactNode }) {
       <ScreenBody>
         <div className={styles.stack}>
           {top}
+
+          <Card>
+            <div className={styles.row}>
+              <strong>{tChat("title")}</strong>
+              <Link
+                href="/sales/inbox"
+                className={styles.smallBtn}
+                style={{ display: "inline-flex", alignItems: "center", textDecoration: "none" }}
+              >
+                {tChat("openInbox")}
+              </Link>
+            </div>
+          </Card>
 
           {banner ? <Banner tone={banner.tone}>{banner.text}</Banner> : null}
 

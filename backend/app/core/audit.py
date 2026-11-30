@@ -87,6 +87,10 @@ EVENTS: frozenset[str] = frozenset(
         "settlement.recorded",
         "return.quarantined",
         "return.inspected",
+        # M3.5: WhatsApp Cloud API inbox
+        "whatsapp.connection_saved",
+        "whatsapp.message_sent",
+        "whatsapp.conversation_closed",
     }
 )
 
