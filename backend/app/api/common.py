@@ -130,3 +130,33 @@ def decode_cursor(raw: str) -> tuple[datetime, uuid.UUID] | None:
     except (ValueError, TypeError, binascii.Error):
         return None
     return position if position[0].tzinfo is not None else None
+
+
+# Tables a route may look a record up in before reading its body (see ``require_record``).
+_RECORD_TABLES = {
+    "customer": "customers",
+    "order": "orders",
+    "courier": "couriers",
+    "shipment": "shipments",
+    "order_return": "order_returns",
+    "whatsapp_conversation": "whatsapp_conversations",
+}
+
+
+def require_record(target_type: str, record_id: uuid.UUID) -> None:
+    """Answer 404 ``not_found`` (``access.denied_tenant``) unless this business has the record.
+
+    Called before the request body is read, so that another business's id and a made-up id
+    get the same answer whatever the body (row-level security hides the other business).
+    """
+    from sqlalchemy import text
+
+    from app.core.request_context import not_found_in_tenant, request_db
+
+    table = _RECORD_TABLES[target_type]
+    found = request_db().execute(
+        text(f"SELECT 1 FROM {table} WHERE id = :id"),  # noqa: S608 - fixed table names
+        {"id": record_id},
+    )
+    if found.first() is None:
+        not_found_in_tenant(target_type, record_id)

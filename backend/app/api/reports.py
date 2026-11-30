@@ -22,21 +22,21 @@ CURRENCIES = frozenset({"USD", "LBP"})
 def summary() -> ResponseReturnValue:
     currency = request.args.get("currency", "USD")
     if currency not in CURRENCIES:
-        validation_failed({"currency": "invalid"})
+        raise validation_failed({"currency": "invalid"})
     store_id: uuid.UUID | None = None
     raw_store = request.args.get("store_id")
     if raw_store:
         try:
             store_id = uuid.UUID(raw_store)
         except ValueError:
-            validation_failed({"store_id": "invalid"})
+            raise validation_failed({"store_id": "invalid"}) from None
     courier_id: uuid.UUID | None = None
     raw_courier = request.args.get("courier_id")
     if raw_courier:
         try:
             courier_id = uuid.UUID(raw_courier)
         except ValueError:
-            validation_failed({"courier_id": "invalid"})
+            raise validation_failed({"courier_id": "invalid"}) from None
     source_channel = request.args.get("source_channel") or None
     data = reports.kpi_summary(
         request_db(),

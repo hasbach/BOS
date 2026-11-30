@@ -28,12 +28,12 @@ def test_webhook_authenticates_exact_raw_body(
     monkeypatch.setattr(whatsapp, "process_webhook_payload", processor)
     url = "/api/v1/webhooks/whatsapp"
 
-    app.config["BOS_CONFIG"] = replace(config, whatsapp_app_secret="")
+    monkeypatch.setitem(app.extensions, "bos_config", replace(config, whatsapp_app_secret=""))
     assert (
         client.post(url, data=payload, content_type="application/json", headers=headers).status_code
         == 403
     )
-    app.config["BOS_CONFIG"] = replace(config, whatsapp_app_secret=secret)
+    monkeypatch.setitem(app.extensions, "bos_config", replace(config, whatsapp_app_secret=secret))
     assert client.post(url, data=payload, content_type="application/json").status_code == 403
     assert (
         client.post(

@@ -8,7 +8,7 @@ from typing import Any
 from flask import Blueprint, jsonify, request
 from flask.typing import ResponseReturnValue
 
-from app.api.common import client_ip, json_body, validation_failed
+from app.api.common import client_ip, json_body, require_record, validation_failed
 from app.core.idempotency import idempotent
 from app.core.identifiers import InvalidIdentifier, normalize_phone
 from app.core.permissions import require
@@ -66,7 +66,7 @@ def list_customers() -> ResponseReturnValue:
         except ValueError:
             errors["limit"] = "invalid"
     if errors:
-        validation_failed(errors)
+        raise validation_failed(errors)
     items = customers.list_customers(request_db(), q=q, limit=limit)
     return jsonify({"customers": items}), 200
 
@@ -100,7 +100,7 @@ def create_customer() -> ResponseReturnValue:
     notes = _opt_str(body, "notes", NOTES_MAX, errors)
 
     if errors:
-        validation_failed(errors)
+        raise validation_failed(errors)
 
     data = CustomerIn(
         name=name,
@@ -141,6 +141,7 @@ def get_customer(customer_id: uuid.UUID) -> ResponseReturnValue:
 @bp.patch("/customers/<uuid:customer_id>")
 @require("order.create")
 def update_customer(customer_id: uuid.UUID) -> ResponseReturnValue:
+    require_record("customer", customer_id)
     body = json_body()
     errors: dict[str, str] = {}
     patch: dict[str, Any] = {}
@@ -175,7 +176,7 @@ def update_customer(customer_id: uuid.UUID) -> ResponseReturnValue:
             patch[field] = _opt_str(body, field, max_len, errors)
 
     if errors:
-        validation_failed(errors)
+        raise validation_failed(errors)
 
     try:
         updated = customers.update_customer(request_db(), _actor(), customer_id, patch)

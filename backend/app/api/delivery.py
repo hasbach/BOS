@@ -11,7 +11,7 @@ from typing import Any
 from flask import Blueprint, Response, jsonify, request
 from flask.typing import ResponseReturnValue
 
-from app.api.common import client_ip, json_body, validation_failed
+from app.api.common import client_ip, json_body, require_record, validation_failed
 from app.core.idempotency import idempotent
 from app.core.permissions import require
 from app.core.request_context import (
@@ -119,7 +119,7 @@ def create_courier() -> ResponseReturnValue:
     if fee is None:
         fee = Decimal("0")
     if errors:
-        validation_failed(errors)
+        raise validation_failed(errors)
 
     raw_phone = body.get("phone")
     phone = raw_phone.strip()[:32] if isinstance(raw_phone, str) and raw_phone.strip() else None
@@ -149,6 +149,7 @@ def create_courier() -> ResponseReturnValue:
 @bp.patch("/couriers/<uuid:courier_id>")
 @require("dispatch.work")
 def update_courier(courier_id: uuid.UUID) -> ResponseReturnValue:
+    require_record("courier", courier_id)
     body = json_body()
     errors: dict[str, str] = {}
     patch: dict[str, Any] = {}
@@ -182,7 +183,7 @@ def update_courier(courier_id: uuid.UUID) -> ResponseReturnValue:
             else None
         )
     if errors:
-        validation_failed(errors)
+        raise validation_failed(errors)
     with _outcomes():
         return jsonify(delivery.update_courier(request_db(), _actor(), courier_id, patch)), 200
 
@@ -199,7 +200,7 @@ def list_shipments() -> ResponseReturnValue:
     if status and status not in SHIPMENT_STATUSES:
         errors["status"] = "invalid"
     if errors:
-        validation_failed(errors)
+        raise validation_failed(errors)
     with _outcomes():
         items = delivery.list_shipments(
             request_db(), current_user().access, courier_id=courier_id, status=status
@@ -220,7 +221,7 @@ def create_shipment() -> ResponseReturnValue:
         else None
     )
     if errors or order_id is None or courier_id is None:
-        validation_failed(errors)
+        raise validation_failed(errors)
     assert order_id is not None and courier_id is not None
 
     tracking_ref = (
@@ -264,7 +265,7 @@ def export_manifest() -> ResponseReturnValue:
     if status not in SHIPMENT_STATUSES:
         errors["status"] = "invalid"
     if errors:
-        validation_failed(errors)
+        raise validation_failed(errors)
     content = delivery.export_manifest_csv(
         request_db(), current_user().access, courier_id=courier_id, status=status
     )
@@ -279,15 +280,16 @@ def export_manifest() -> ResponseReturnValue:
 @bp.post("/delivery/shipments/<uuid:shipment_id>/status")
 @require("dispatch.work", store_filtered=True)
 def update_shipment_status(shipment_id: uuid.UUID) -> ResponseReturnValue:
+    require_record("shipment", shipment_id)
     body = json_body()
     status = body.get("status")
     if not isinstance(status, str) or status not in SHIPMENT_STATUSES:
-        validation_failed({"status": "invalid"})
+        raise validation_failed({"status": "invalid"})
     assert isinstance(status, str)
     raw_note = body.get("note")
     note = raw_note.strip() if isinstance(raw_note, str) and raw_note.strip() else None
     if note and len(note) > 500:
-        validation_failed({"note": "too_long"})
+        raise validation_failed({"note": "too_long"})
     with _outcomes():
         res = delivery.update_shipment_status(
             request_db(), current_user().access, _actor(), shipment_id, status, note
@@ -303,7 +305,7 @@ def update_shipment_status(shipment_id: uuid.UUID) -> ResponseReturnValue:
 def get_settlement_summary() -> ResponseReturnValue:
     currency = request.args.get("currency", "USD")
     if currency not in CURRENCIES:
-        validation_failed({"currency": "invalid"})
+        raise validation_failed({"currency": "invalid"})
     return jsonify({"couriers": delivery.settlement_summary(request_db(), currency=currency)}), 200
 
 
@@ -313,7 +315,7 @@ def get_settlement_entries() -> ResponseReturnValue:
     errors: dict[str, str] = {}
     courier_id = _opt_uuid(request.args.get("courier_id"), "courier_id", errors)
     if errors:
-        validation_failed(errors)
+        raise validation_failed(errors)
     return jsonify(
         {"entries": delivery.list_settlement_entries(request_db(), courier_id=courier_id)}
     ), 200
@@ -338,7 +340,7 @@ def record_remittance() -> ResponseReturnValue:
     if amount is None:
         errors["amount"] = "invalid"
     if errors or courier_id is None or amount is None:
-        validation_failed(errors)
+        raise validation_failed(errors)
     assert courier_id is not None and amount is not None
 
     reference = (
@@ -394,15 +396,16 @@ def list_returns() -> ResponseReturnValue:
 @bp.post("/returns/<uuid:return_id>/inspect")
 @require("stock.adjust")
 def inspect_return(return_id: uuid.UUID) -> ResponseReturnValue:
+    require_record("order_return", return_id)
     body = json_body()
     action = body.get("action")
     if not isinstance(action, str) or action not in RETURN_ACTIONS:
-        validation_failed({"action": "invalid"})
+        raise validation_failed({"action": "invalid"})
     assert isinstance(action, str)
     raw_notes = body.get("notes")
     notes = raw_notes.strip() if isinstance(raw_notes, str) and raw_notes.strip() else None
     if notes and len(notes) > 500:
-        validation_failed({"notes": "too_long"})
+        raise validation_failed({"notes": "too_long"})
     with _outcomes():
         res = delivery.inspect_return(request_db(), _actor(), return_id, action=action, notes=notes)
     return jsonify(res), 200

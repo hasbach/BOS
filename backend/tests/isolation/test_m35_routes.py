@@ -66,8 +66,9 @@ def test_m35_cross_tenant_and_cross_store(
     config: Config,
     user_client: Callable[[uuid.UUID, uuid.UUID], FlaskClient],
     fresh_staffed_tenants: TwoTenants,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    app.config["BOS_CONFIG"] = replace(config, environment="development")
+    monkeypatch.setitem(app.extensions, "bos_config", replace(config, environment="development"))
     a, b = fresh_staffed_tenants.a, fresh_staffed_tenants.b
     owner_a = user_client(a.user_id, a.tenant_id)
     owner_b = user_client(b.user_id, b.tenant_id)
@@ -125,7 +126,11 @@ def test_inbox_receives_signed_messages_and_replays_once(
     monkeypatch.setattr(
         whatsapp, "_dispatch_to_meta_cloud_api", lambda **_: ("wamid.outbound", "sent", None)
     )
-    app.config["BOS_CONFIG"] = replace(config, environment="production", whatsapp_app_secret=secret)
+    monkeypatch.setitem(
+        app.extensions,
+        "bos_config",
+        replace(config, environment="production", whatsapp_app_secret=secret),
+    )
     a = fresh_staffed_tenants.a
     owner = user_client(a.user_id, a.tenant_id)
     connection = owner.put(

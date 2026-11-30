@@ -11,7 +11,7 @@ from flask import Blueprint, Response, current_app, jsonify, request
 from flask.typing import ResponseReturnValue
 from sqlalchemy import text
 
-from app.api.common import client_ip, json_body, validation_failed
+from app.api.common import client_ip, json_body, require_record, validation_failed
 from app.core.db import engine_of
 from app.core.idempotency import idempotent
 from app.core.identifiers import InvalidIdentifier, normalize_phone
@@ -37,7 +37,7 @@ def _actor() -> whatsapp.Actor:
 
 
 def _secret_key() -> str:
-    return str(current_app.config["BOS_CONFIG"].secret_key)
+    return str(current_app.extensions["bos_config"].secret_key)
 
 
 @contextmanager
@@ -84,7 +84,7 @@ def save_connection() -> ResponseReturnValue:
         status = "pending"
 
     if errors or store_id is None:
-        validation_failed(errors)
+        raise validation_failed(errors)
     assert store_id is not None
 
     def _opt(field: str, limit: int) -> str | None:
@@ -120,7 +120,7 @@ def list_conversations() -> ResponseReturnValue:
         try:
             store_id = uuid.UUID(raw_store)
         except ValueError:
-            validation_failed({"store_id": "invalid"})
+            raise validation_failed({"store_id": "invalid"}) from None
     with _outcomes():
         convs = whatsapp.list_conversations(request_db(), current_user().access, store_id=store_id)
     return jsonify({"conversations": convs}), 200
@@ -152,7 +152,7 @@ def open_conversation() -> ResponseReturnValue:
             errors["customer_phone"] = "invalid_phone"
 
     if errors or store_id is None:
-        validation_failed(errors)
+        raise validation_failed(errors)
     assert store_id is not None
 
     raw_name = body.get("customer_name")
@@ -182,6 +182,7 @@ def get_conversation(conversation_id: uuid.UUID) -> ResponseReturnValue:
 @bp.post("/chat/conversations/<uuid:conversation_id>/messages")
 @require("chat.send", store_filtered=True)
 def send_message(conversation_id: uuid.UUID) -> ResponseReturnValue:
+    require_record("whatsapp_conversation", conversation_id)
     body = json_body()
     errors: dict[str, str] = {}
     mtype = body.get("message_type", "text")
@@ -207,7 +208,7 @@ def send_message(conversation_id: uuid.UUID) -> ResponseReturnValue:
             errors["order_id"] = "invalid"
 
     if errors:
-        validation_failed(errors)
+        raise validation_failed(errors)
 
     def _create() -> tuple[uuid.UUID, ResponseReturnValue]:
         with _outcomes():
@@ -221,7 +222,7 @@ def send_message(conversation_id: uuid.UUID) -> ResponseReturnValue:
                 template_name=tpl,
                 order_id=order_id,
                 secret_key=_secret_key(),
-                allow_sandbox=current_app.config["BOS_CONFIG"].environment == "development",
+                allow_sandbox=current_app.extensions["bos_config"].environment == "development",
             )
         return mid, (jsonify(msg), 201)
 
@@ -234,13 +235,14 @@ def send_message(conversation_id: uuid.UUID) -> ResponseReturnValue:
 @bp.post("/chat/conversations/<uuid:conversation_id>/simulate-inbound")
 @require("chat.send", store_filtered=True)
 def simulate_inbound(conversation_id: uuid.UUID) -> ResponseReturnValue:
-    if current_app.config["BOS_CONFIG"].environment != "development":
+    if current_app.extensions["bos_config"].environment != "development":
         raise ApiError(404, "not_found", "Not found")
+    require_record("whatsapp_conversation", conversation_id)
     body = json_body()
     raw_text = body.get("body")
     msg_body = raw_text.strip() if isinstance(raw_text, str) else ""
     if not msg_body:
-        validation_failed({"body": "required"})
+        raise validation_failed({"body": "required"})
 
     with _outcomes():
         conv = whatsapp.get_conversation(request_db(), current_user().access, conversation_id)
@@ -279,7 +281,7 @@ def verify_webhook() -> ResponseReturnValue:
 @bp.post("/webhooks/whatsapp")
 @public
 def receive_webhook() -> ResponseReturnValue:
-    secret: str = current_app.config["BOS_CONFIG"].whatsapp_app_secret
+    secret: str = current_app.extensions["bos_config"].whatsapp_app_secret
     signature = request.headers.get("X-Hub-Signature-256", "")
     if not secret or not signature.startswith("sha256="):
         raise ApiError(403, "forbidden", "Invalid webhook signature")

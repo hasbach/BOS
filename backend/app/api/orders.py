@@ -12,7 +12,7 @@ from typing import Any
 from flask import Blueprint, jsonify, request
 from flask.typing import ResponseReturnValue
 
-from app.api.common import client_ip, json_body, validation_failed
+from app.api.common import client_ip, json_body, require_record, validation_failed
 from app.core.idempotency import idempotent
 from app.core.permissions import require
 from app.core.request_context import (
@@ -66,7 +66,7 @@ def _outcomes() -> Iterator[None]:
     except OutOfScope as outside:
         not_found_in_scope(outside.target_type, outside.target_id, outside.permission)
     except OrderValidation as exc:
-        validation_failed(exc.fields)
+        raise validation_failed(exc.fields) from None
     except OrderConflict as exc:
         raise ApiError(409, exc.code, exc.message, extra=exc.extra) from None
     except allocation.AllocationRefused as exc:
@@ -240,7 +240,7 @@ def list_orders() -> ResponseReturnValue:
             errors["limit"] = "invalid"
 
     if errors:
-        validation_failed(errors)
+        raise validation_failed(errors)
 
     with _outcomes():
         items = orders.list_orders(
@@ -285,7 +285,7 @@ def create_order() -> ResponseReturnValue:
     lines = _parse_lines(body.get("lines", []), currency, errors)
 
     if errors or source_store_id is None or delivery_fee is None or discount_amount is None:
-        validation_failed(errors)
+        raise validation_failed(errors)
     assert source_store_id is not None
     assert delivery_fee is not None
     assert discount_amount is not None
@@ -331,6 +331,7 @@ def get_order(order_id: uuid.UUID) -> ResponseReturnValue:
 @bp.patch("/orders/<uuid:order_id>")
 @require("order.create", store_filtered=True)
 def update_order(order_id: uuid.UUID) -> ResponseReturnValue:
+    require_record("order", order_id)
     body = json_body()
     errors: dict[str, str] = {}
     patch: dict[str, Any] = {}
@@ -392,7 +393,7 @@ def update_order(order_id: uuid.UUID) -> ResponseReturnValue:
         patch["lines"] = _parse_lines(body["lines"], currency, errors)
 
     if errors:
-        validation_failed(errors)
+        raise validation_failed(errors)
 
     with _outcomes():
         detail = orders.update_draft(request_db(), current_user().access, _actor(), order_id, patch)
@@ -427,13 +428,14 @@ def confirm_order(order_id: uuid.UUID) -> ResponseReturnValue:
 @bp.post("/orders/<uuid:order_id>/cancel")
 @require("order.cancel", store_filtered=True)
 def cancel_order(order_id: uuid.UUID) -> ResponseReturnValue:
+    require_record("order", order_id)
     body = json_body()
     raw_reason = body.get("reason")
     reason = raw_reason.strip() if isinstance(raw_reason, str) else ""
     if not reason:
-        validation_failed({"reason": "required"})
+        raise validation_failed({"reason": "required"})
     if len(reason) > 500:
-        validation_failed({"reason": "too_long"})
+        raise validation_failed({"reason": "too_long"})
 
     with _outcomes():
         detail = orders.cancel_order(
@@ -445,6 +447,7 @@ def cancel_order(order_id: uuid.UUID) -> ResponseReturnValue:
 @bp.post("/orders/<uuid:order_id>/amend")
 @require("order.amend", store_filtered=True)
 def amend_order(order_id: uuid.UUID) -> ResponseReturnValue:
+    require_record("order", order_id)
     body = json_body()
     errors: dict[str, str] = {}
     raw_reason = body.get("reason")
@@ -477,7 +480,7 @@ def amend_order(order_id: uuid.UUID) -> ResponseReturnValue:
         patch["lines"] = _parse_lines(body["lines"], "USD", errors)
 
     if errors:
-        validation_failed(errors)
+        raise validation_failed(errors)
 
     with _outcomes():
         detail = orders.amend_order(

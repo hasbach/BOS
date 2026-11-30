@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from flask import Blueprint, jsonify
 from flask.typing import ResponseReturnValue
 
-from app.api.common import client_ip, json_body, validation_failed
+from app.api.common import client_ip, json_body, require_record, validation_failed
 from app.core.permissions import require
 from app.core.request_context import (
     current_user,
@@ -68,6 +68,7 @@ def start_picking(order_id: uuid.UUID) -> ResponseReturnValue:
 @bp.post("/packing/orders/<uuid:order_id>/check-line")
 @require("packing.work", store_filtered=True)
 def check_line(order_id: uuid.UUID) -> ResponseReturnValue:
+    require_record("order", order_id)
     body = json_body()
     errors: dict[str, str] = {}
     raw_line = body.get("order_line_id")
@@ -85,7 +86,7 @@ def check_line(order_id: uuid.UUID) -> ResponseReturnValue:
         errors["picked_quantity"] = "invalid"
 
     if errors or line_id is None or not isinstance(qty, int):
-        validation_failed(errors)
+        raise validation_failed(errors)
     assert line_id is not None
     assert isinstance(qty, int)
 
@@ -99,13 +100,14 @@ def check_line(order_id: uuid.UUID) -> ResponseReturnValue:
 @bp.post("/packing/orders/<uuid:order_id>/exception")
 @require("packing.work", store_filtered=True)
 def flag_exception(order_id: uuid.UUID) -> ResponseReturnValue:
+    require_record("order", order_id)
     body = json_body()
     raw_note = body.get("note")
     note = raw_note.strip() if isinstance(raw_note, str) else ""
     if not note:
-        validation_failed({"note": "required"})
+        raise validation_failed({"note": "required"})
     if len(note) > 500:
-        validation_failed({"note": "too_long"})
+        raise validation_failed({"note": "too_long"})
     with _outcomes():
         res = packing.flag_exception(request_db(), current_user().access, _actor(), order_id, note)
     return jsonify(res), 200
@@ -114,6 +116,7 @@ def flag_exception(order_id: uuid.UUID) -> ResponseReturnValue:
 @bp.post("/packing/orders/<uuid:order_id>/pack")
 @require("packing.work", store_filtered=True)
 def mark_packed(order_id: uuid.UUID) -> ResponseReturnValue:
+    require_record("order", order_id)
     body = json_body() if body_present() else {}
     raw_override = body.get("override_reason")
     override_reason = (

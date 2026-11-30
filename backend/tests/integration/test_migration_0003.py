@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 from alembic import command
+from alembic.script import ScriptDirectory
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import DBAPIError
 
@@ -174,7 +175,8 @@ def test_0003_backfills_warehouses_and_rolls_back_to_0002_and_forward_again(
 
     command.upgrade(alembic, "head")
 
-    assert _value(owner_engine, "SELECT version_num FROM alembic_version") == "0003"
+    head = ScriptDirectory.from_config(alembic).get_current_head()
+    assert _value(owner_engine, "SELECT version_num FROM alembic_version") == head
     assert _value(owner_engine, "SELECT count(*) FROM warehouses") == 2
 
 

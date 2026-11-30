@@ -87,7 +87,7 @@ def is_window_open(last_inbound_at: datetime | None, *, now: datetime | None = N
 
 
 def list_connections(db: Session, access: Access) -> list[dict[str, Any]]:
-    where = ["s.is_active = true"]
+    where = ["s.status = 'active'"]
     params: dict[str, Any] = {}
     if not access.sees_all_stores:
         allowed = list(access.store_ids)
@@ -98,7 +98,7 @@ def list_connections(db: Session, access: Access) -> list[dict[str, Any]]:
 
     rows = db.execute(
         text(
-            "SELECT s.id AS store_id, s.name AS store_name, s.whatsapp_number, "  # noqa: S608
+            "SELECT s.id AS store_id, s.name AS store_name, s.whatsapp_e164 AS whatsapp_number, "  # noqa: S608
             "wc.id AS conn_id, wc.phone_number_id, wc.waba_id, wc.display_phone, "
             "wc.coexistence_status, wc.is_active, "
             "(wc.access_token_encrypted IS NOT NULL) AS has_token, "
@@ -143,7 +143,8 @@ def upsert_connection(
     secret_key: str,
 ) -> dict[str, Any]:
     store = db.execute(
-        text("SELECT id, name, whatsapp_number FROM stores WHERE id = :id"), {"id": store_id}
+        text("SELECT id, name, whatsapp_e164 AS whatsapp_number FROM stores WHERE id = :id"),
+        {"id": store_id},
     ).one_or_none()
     if store is None:
         raise NotFound("store", store_id)

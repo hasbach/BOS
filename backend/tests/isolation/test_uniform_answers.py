@@ -14,6 +14,7 @@ import io
 import re
 import uuid
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -31,6 +32,7 @@ from tests.integration.us1_support import (
     shared_app_fixture,
 )
 from tests.integration.us3_support import image_bytes
+from tests.isolation.order_workflow import draft_data
 
 UserClient = Callable[[uuid.UUID, uuid.UUID], FlaskClient]
 
@@ -40,6 +42,13 @@ PRODUCTS = "/api/v1/catalog/products"
 PHOTOS = "/api/v1/catalog/photos"
 VARIANTS = "/api/v1/catalog/variants"
 IMPORTS = "/api/v1/catalog/imports"
+CUSTOMERS = "/api/v1/customers"
+ORDERS = "/api/v1/orders"
+PACKING = "/api/v1/packing/orders"
+COURIERS = "/api/v1/couriers"
+SHIPMENTS = "/api/v1/delivery/shipments"
+RETURNS = "/api/v1/returns"
+CONVERSATIONS = "/api/v1/chat/conversations"
 _PRODUCT = {
     "version": 1,
     "code": "TAKEN",
@@ -120,6 +129,67 @@ _WRITES: list[Call] = [
     ("movements-read", "GET", VARIANTS + "/{id}/movements", "json", None),
     ("import-read", "GET", IMPORTS + "/{id}", "json", None),
     ("import-confirm", "POST", IMPORTS + "/{id}/confirm", "json", None),
+    # M2 orders and customers: the record is looked up before the body is checked.
+    ("customer-read", "GET", CUSTOMERS + "/{id}", "json", None),
+    ("customer-patch-empty-name", "PATCH", CUSTOMERS + "/{id}", "json", {"name": ""}),
+    ("customer-patch-bad-phone", "PATCH", CUSTOMERS + "/{id}", "json", {"phone": "x"}),
+    ("customer-patch-junk", "PATCH", CUSTOMERS + "/{id}", "raw", "[1]"),
+    ("customer-patch-valid", "PATCH", CUSTOMERS + "/{id}", "json", {"name": "Renamed"}),
+    ("order-read", "GET", ORDERS + "/{id}", "json", None),
+    ("order-patch-bad-lines", "PATCH", ORDERS + "/{id}", "json", {"lines": "x"}),
+    ("order-patch-junk", "PATCH", ORDERS + "/{id}", "raw", "[1]"),
+    ("order-patch-valid", "PATCH", ORDERS + "/{id}", "json", {"customer_name": "Renamed"}),
+    ("order-delete", "DELETE", ORDERS + "/{id}", "json", None),
+    ("order-delete-junk", "DELETE", ORDERS + "/{id}", "raw", "[1]"),
+    ("order-confirm", "POST", ORDERS + "/{id}/confirm", "json", {}),
+    ("order-confirm-junk", "POST", ORDERS + "/{id}/confirm", "raw", "[1]"),
+    ("order-cancel-no-reason", "POST", ORDERS + "/{id}/cancel", "json", {}),
+    ("order-cancel-junk", "POST", ORDERS + "/{id}/cancel", "raw", "[1]"),
+    ("order-cancel-valid", "POST", ORDERS + "/{id}/cancel", "json", {"reason": "Test"}),
+    ("order-amend-bad-lines", "POST", ORDERS + "/{id}/amend", "json", {"lines": "x"}),
+    ("order-amend-junk", "POST", ORDERS + "/{id}/amend", "raw", "[1]"),
+    ("order-amend-empty", "POST", ORDERS + "/{id}/amend", "json", {}),
+    # M3 packing, delivery, couriers and returns.
+    ("packing-read", "GET", PACKING + "/{id}", "json", None),
+    ("packing-start", "POST", PACKING + "/{id}/start", "json", {}),
+    ("packing-start-junk", "POST", PACKING + "/{id}/start", "raw", "[1]"),
+    ("packing-check-empty", "POST", PACKING + "/{id}/check-line", "json", {}),
+    ("packing-check-junk", "POST", PACKING + "/{id}/check-line", "raw", "[1]"),
+    (
+        "packing-check-valid",
+        "POST",
+        PACKING + "/{id}/check-line",
+        "json",
+        {"order_line_id": str(uuid.UUID(int=1)), "picked_quantity": 1},
+    ),
+    ("packing-exception-empty", "POST", PACKING + "/{id}/exception", "json", {}),
+    ("packing-exception-junk", "POST", PACKING + "/{id}/exception", "raw", "[1]"),
+    ("packing-exception-valid", "POST", PACKING + "/{id}/exception", "json", {"note": "x"}),
+    ("packing-pack", "POST", PACKING + "/{id}/pack", "json", {}),
+    ("packing-pack-junk", "POST", PACKING + "/{id}/pack", "raw", "[1]"),
+    ("courier-patch-empty-name", "PATCH", COURIERS + "/{id}", "json", {"name": ""}),
+    ("courier-patch-junk", "PATCH", COURIERS + "/{id}", "raw", "[1]"),
+    ("courier-patch-valid", "PATCH", COURIERS + "/{id}", "json", {"name": "Renamed"}),
+    ("shipment-status-bad", "POST", SHIPMENTS + "/{id}/status", "json", {"status": "x"}),
+    ("shipment-status-junk", "POST", SHIPMENTS + "/{id}/status", "raw", "[1]"),
+    ("shipment-status-valid", "POST", SHIPMENTS + "/{id}/status", "json", {"status": "delivered"}),
+    ("return-inspect-bad", "POST", RETURNS + "/{id}/inspect", "json", {"action": "x"}),
+    ("return-inspect-junk", "POST", RETURNS + "/{id}/inspect", "raw", "[1]"),
+    ("return-inspect-valid", "POST", RETURNS + "/{id}/inspect", "json", {"action": "damaged"}),
+    # M3.5 chat.
+    ("chat-read", "GET", CONVERSATIONS + "/{id}", "json", None),
+    ("chat-send-empty", "POST", CONVERSATIONS + "/{id}/messages", "json", {}),
+    ("chat-send-junk", "POST", CONVERSATIONS + "/{id}/messages", "raw", "[1]"),
+    ("chat-send-valid", "POST", CONVERSATIONS + "/{id}/messages", "json", {"body": "Hi"}),
+    ("chat-simulate-empty", "POST", CONVERSATIONS + "/{id}/simulate-inbound", "json", {}),
+    ("chat-simulate-junk", "POST", CONVERSATIONS + "/{id}/simulate-inbound", "raw", "[1]"),
+    (
+        "chat-simulate-valid",
+        "POST",
+        CONVERSATIONS + "/{id}/simulate-inbound",
+        "json",
+        {"body": "Hi"},
+    ),
 ]
 
 
@@ -188,8 +258,15 @@ def test_foreign_and_made_up_ids_get_one_answer_whatever_the_body(
     how: str,
     payload: Any,
     role: str,
+    app: Flask,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     a, b = worlds.a, worlds.b
+    if template.endswith("/simulate-inbound"):  # the route exists in development only
+        config = app.extensions["bos_config"]
+        monkeypatch.setitem(
+            app.extensions, "bos_config", replace(config, environment="development")
+        )
     attacker = user_client(b.user(role), b.tenant_id)
     if template.startswith(IMPORTS):
         owner = user_client(a.user_id, a.tenant_id)
@@ -205,6 +282,8 @@ def test_foreign_and_made_up_ids_get_one_answer_whatever_the_body(
         )
         assert preview.status_code == 201
         foreign_ids = [uuid.UUID(preview.get_json()["id"])]
+    elif template.startswith(_ORDER_PREFIXES):
+        foreign_ids = _order_records(user_client(a.user_id, a.tenant_id), a, template)
     else:
         foreign_ids = _foreign_ids_for_test(owner_engine, a, template)
     if not foreign_ids:
@@ -228,6 +307,47 @@ def test_foreign_and_made_up_ids_get_one_answer_whatever_the_body(
         seen += 2
 
     assert history(owner_engine, a.tenant_id, "access.denied_tenant") == []
+
+
+_ORDER_PREFIXES = (CUSTOMERS, ORDERS, PACKING, COURIERS, SHIPMENTS, RETURNS, CONVERSATIONS)
+
+
+def _created(response: Any) -> uuid.UUID:
+    assert response.status_code in (200, 201), response.get_json()
+    return uuid.UUID(response.get_json()["id"])
+
+
+def _order_records(owner: FlaskClient, world: World, template: str) -> list[uuid.UUID]:
+    """Business A's customers, orders, couriers, shipments, returns and chats, via the API."""
+    if template.startswith(CUSTOMERS):
+        customer = {"name": "Foreign", "phone": "+96170999888"}
+        return [_created(owner.post(CUSTOMERS, headers=CSRF, json=customer))]
+    if template.startswith(CONVERSATIONS):
+        chat = {"store_id": str(world.store_id), "customer_phone": "+96170123456"}
+        return [_created(owner.post(CONVERSATIONS, headers=CSRF, json=chat))]
+    if template.startswith(COURIERS):
+        return [_created(owner.post(COURIERS, headers=CSRF, json={"name": "Foreign courier"}))]
+    order = _created(owner.post(ORDERS, headers=CSRF, json=draft_data(world.store_id)))
+    if template in (ORDERS + "/{id}", ORDERS + "/{id}/confirm"):
+        return [order]
+    confirmed = owner.post(f"{ORDERS}/{order}/confirm", headers=CSRF, json={})
+    assert confirmed.status_code == 200, confirmed.get_json()
+    if template.startswith((ORDERS, PACKING)):
+        return [order]
+    packed = owner.post(
+        f"{PACKING}/{order}/pack", headers=CSRF, json={"override_reason": "Test fixture"}
+    )
+    assert packed.status_code == 200, packed.get_json()
+    courier = _created(owner.post(COURIERS, headers=CSRF, json={"name": "Foreign courier"}))
+    dispatch = {"order_id": str(order), "courier_id": str(courier)}
+    shipment = _created(owner.post(SHIPMENTS, headers=CSRF, json=dispatch))
+    if template.startswith(SHIPMENTS):
+        return [shipment]
+    returned = owner.post(
+        f"{SHIPMENTS}/{shipment}/status", headers=CSRF, json={"status": "returned"}
+    )
+    assert returned.status_code == 200, returned.get_json()
+    return [uuid.UUID(owner.get(RETURNS).get_json()["returns"][0]["id"])]
 
 
 def _foreign_ids_for_test(owner: Engine, world: World, template: str) -> list[uuid.UUID]:
