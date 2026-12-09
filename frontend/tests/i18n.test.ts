@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import ar from "../messages/ar.json";
 import en from "../messages/en.json";
+import { GLOBAL_NAMESPACES, pickMessages } from "@/i18n/messages";
 import { dirFor, routing } from "@/i18n/routing";
 
 function keys(value: unknown, prefix = ""): string[] {
@@ -31,5 +32,16 @@ describe("locales", () => {
         expect(typeof text === "string" && text.trim().length > 0, key).toBe(true);
       }
     }
+  });
+
+  it("picks only requested top-level and dotted namespaces", () => {
+    const globalPicked = pickMessages(en, GLOBAL_NAMESPACES);
+    expect(Object.keys(globalPicked).sort()).toEqual([...GLOBAL_NAMESPACES].sort());
+    expect(globalPicked).not.toHaveProperty("catalog");
+    expect(globalPicked).not.toHaveProperty("staff");
+
+    const salesPicked = pickMessages(en, ["sales", "catalog.lowStock.row"]);
+    expect(Object.keys(salesPicked).sort()).toEqual(["catalog", "sales"]);
+    expect(salesPicked.catalog).toEqual({ lowStock: { row: en.catalog.lowStock.row } });
   });
 });

@@ -8,9 +8,8 @@ describe("security headers (next.config.ts)", () => {
   it("applies the five headers to every route", async () => {
     expect(config.headers).toBeTypeOf("function");
     const rules = await config.headers!();
-    expect(rules).toHaveLength(1);
-    const [rule] = rules;
-    expect(rule?.source).toBe("/:path*");
+    const rule = rules.find((candidate) => candidate.source === "/:path*");
+    expect(rule).toBeDefined();
     const headers = Object.fromEntries((rule?.headers ?? []).map(({ key, value }) => [key, value]));
     expect(headers).toEqual({
       "Content-Security-Policy": "frame-ancestors 'none'",
@@ -18,6 +17,16 @@ describe("security headers (next.config.ts)", () => {
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "strict-origin-when-cross-origin",
       "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    });
+  });
+
+  it("caches /icons/:path* with stale-while-revalidate", async () => {
+    const rules = await config.headers!();
+    const iconRule = rules.find((candidate) => candidate.source === "/icons/:path*");
+    expect(iconRule).toBeDefined();
+    const headers = Object.fromEntries((iconRule?.headers ?? []).map(({ key, value }) => [key, value]));
+    expect(headers).toEqual({
+      "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
     });
   });
 
