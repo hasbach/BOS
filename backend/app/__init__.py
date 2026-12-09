@@ -43,7 +43,14 @@ def create_app(config: Config | None = None) -> Flask:
     _configure_logging(app)
     register_error_handlers(app)
     _register_request_logging(app)
-    init_engine(app, cfg.database_url)
+    init_engine(
+        app,
+        cfg.database_url,
+        pool_size=cfg.db_pool_size,
+        max_overflow=cfg.db_max_overflow,
+        pool_recycle=cfg.db_pool_recycle,
+        pool_timeout=cfg.db_pool_timeout,
+    )
 
     from app.core.request_context import register_request_context
 

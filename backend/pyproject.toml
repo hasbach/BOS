@@ -11,6 +11,7 @@ dependencies = [
     "argon2-cffi>=23.1",
     "phonenumbers>=8.13",
     "pillow>=11.0",
+    "gunicorn>=23.0",
 ]
 
 [dependency-groups]

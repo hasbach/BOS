@@ -168,9 +168,10 @@ def lookup(db: Session, token: str, *, now: datetime | None = None) -> SessionRe
     if not token:
         return None
     at = _now(now)
+    token_hash = hash_token(token)
     row = db.execute(
         text(f"SELECT {_COLUMNS} FROM sessions WHERE token_hash = :hash AND {_LIVE}"),  # noqa: S608
-        {"hash": hash_token(token), "now": at},
+        {"hash": token_hash, "now": at},
     ).one_or_none()
     if row is None:
         return None
@@ -184,7 +185,7 @@ def lookup(db: Session, token: str, *, now: datetime | None = None) -> SessionRe
         ),
         {
             "id": record.id,
-            "hash": hash_token(token),
+            "hash": token_hash,
             "now": at,
             "idle": at + _idle(record.is_operator),
         },

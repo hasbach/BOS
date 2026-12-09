@@ -102,10 +102,11 @@ def idempotent(resource_type: str, *, create: Create, replay: Replay) -> Respons
     fingerprint = request_hash()
 
     found = _lookup(db, key)
-    if found is not None:
+    if found is not None and found.live:
         return _repeat(found, fingerprint, resource_type, replay)
-    # An expired key is ignored: forget it, so this request can take its place.
-    db.execute(_DELETE_EXPIRED, key.params())
+    if found is not None:
+        # An expired key is ignored: forget it, so this request can take its place.
+        db.execute(_DELETE_EXPIRED, key.params())
 
     try:
         with db.begin_nested():
@@ -124,7 +125,7 @@ def idempotent(resource_type: str, *, create: Create, replay: Replay) -> Respons
         # Either a duplicate of this very request committed first (on the key itself, or on
         # a unique constraint ``create`` ran into), or this is an unrelated conflict.
         found = _lookup(db, key)
-        if found is None:
+        if found is None or not found.live:
             raise
         return _repeat(found, fingerprint, resource_type, replay)
     return response
@@ -153,6 +154,7 @@ class _Found:
     request_hash: bytes
     resource_type: str
     resource_id: uuid.UUID
+    live: bool
 
 
 def _key_for(raw_key: str) -> _Key:
@@ -169,9 +171,9 @@ def _key_for(raw_key: str) -> _Key:
 
 def _lookup(db: Session, key: _Key) -> _Found | None:
     row = db.execute(_LOOKUP, key.params()).one_or_none()
-    if row is None or not row.live:
+    if row is None:
         return None
-    return _Found(bytes(row.request_hash), row.resource_type, row.resource_id)
+    return _Found(bytes(row.request_hash), row.resource_type, row.resource_id, bool(row.live))
 
 
 def _repeat(

@@ -28,19 +28,55 @@ CONNECTION_OPTIONS = (
 )
 
 
-def make_engine(database_url: str) -> Engine:
+DEFAULT_POOL_SIZE = 10
+DEFAULT_MAX_OVERFLOW = 5
+DEFAULT_POOL_RECYCLE = 1800
+DEFAULT_POOL_TIMEOUT = 10
+
+
+def make_engine(
+    database_url: str,
+    *,
+    pool_size: int = DEFAULT_POOL_SIZE,
+    max_overflow: int = DEFAULT_MAX_OVERFLOW,
+    pool_recycle: int = DEFAULT_POOL_RECYCLE,
+    pool_timeout: int = DEFAULT_POOL_TIMEOUT,
+) -> Engine:
     return create_engine(
         database_url,
         pool_pre_ping=True,
+        pool_size=pool_size,
+        max_overflow=max_overflow,
+        pool_recycle=pool_recycle,
+        pool_timeout=pool_timeout,
         # Error messages (and so logged tracebacks) must not carry bound values: they include
         # password hashes, token hashes, phone numbers and emails.
         hide_parameters=True,
-        connect_args={"options": CONNECTION_OPTIONS},
+        connect_args={
+            "options": CONNECTION_OPTIONS,
+            # plan_cache_mode=force_custom_plan already prevents generic plans, so disable
+            # psycopg's server-side auto-prepare to avoid wasted PREPARE round-trips.
+            "prepare_threshold": None,
+        },
     )
 
 
-def init_engine(app: Flask, database_url: str) -> Engine:
-    engine = make_engine(database_url)
+def init_engine(
+    app: Flask,
+    database_url: str,
+    *,
+    pool_size: int = DEFAULT_POOL_SIZE,
+    max_overflow: int = DEFAULT_MAX_OVERFLOW,
+    pool_recycle: int = DEFAULT_POOL_RECYCLE,
+    pool_timeout: int = DEFAULT_POOL_TIMEOUT,
+) -> Engine:
+    engine = make_engine(
+        database_url,
+        pool_size=pool_size,
+        max_overflow=max_overflow,
+        pool_recycle=pool_recycle,
+        pool_timeout=pool_timeout,
+    )
     app.extensions[_EXTENSION_KEY] = engine
     return engine
 

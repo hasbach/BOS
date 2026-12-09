@@ -19,14 +19,17 @@ links can be read on a PC with no mail server (the end-to-end tests read codes t
 
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import os
 import re
 import smtplib
 import ssl
+import threading
 import uuid
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from pathlib import Path
@@ -41,8 +44,32 @@ from app.core import audit
 from app.core.tenancy import tenant_transaction
 
 SMTP_TIMEOUT_SECONDS = 10
+MAIL_WORKERS = 4
 
 log = logging.getLogger("bos.mailer")
+
+_EXECUTOR_LOCK = threading.Lock()
+_MAIL_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _mail_executor() -> ThreadPoolExecutor:
+    global _MAIL_EXECUTOR
+    with _EXECUTOR_LOCK:
+        if _MAIL_EXECUTOR is None:
+            _MAIL_EXECUTOR = ThreadPoolExecutor(
+                max_workers=MAIL_WORKERS, thread_name_prefix="bos-mailer"
+            )
+            atexit.register(_shutdown_executor)
+        return _MAIL_EXECUTOR
+
+
+def _shutdown_executor() -> None:
+    global _MAIL_EXECUTOR
+    with _EXECUTOR_LOCK:
+        executor = _MAIL_EXECUTOR
+        _MAIL_EXECUTOR = None
+    if executor is not None:
+        executor.shutdown(wait=False)
 
 # One "@", no whitespace or control characters anywhere: header injection is refused before
 # a message is built.
@@ -96,6 +123,38 @@ class Mailer:
             log.warning("email not sent: purpose=%s domain=%s error=%s", purpose, domain, error)
         self._record(tenant_id, purpose, domain, error)
         return error is None
+
+    def send_async(
+        self,
+        to: str,
+        subject: str,
+        text: str,
+        html: str | None = None,
+        *,
+        tenant_id: uuid.UUID,
+        purpose: str,
+    ) -> Future[bool] | None:
+        """Offload real SMTP delivery to a bounded worker pool; stay synchronous in tests/outbox."""
+        if self._should_send_async():
+            return _mail_executor().submit(
+                self.send,
+                to,
+                subject,
+                text,
+                html,
+                tenant_id=tenant_id,
+                purpose=purpose,
+            )
+        self.send(to, subject, text, html, tenant_id=tenant_id, purpose=purpose)
+        return None
+
+    def _should_send_async(self) -> bool:
+        return (
+            bool(self._config.smtp_host.strip())
+            and not self._config.testing
+            and not self._config.mail_outbox_dir
+            and self._smtp_factory is smtplib.SMTP
+        )
 
     def _deliver(self, message: EmailMessage) -> None:
         cfg = self._config
