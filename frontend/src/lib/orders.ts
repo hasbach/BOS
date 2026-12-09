@@ -135,9 +135,10 @@ export interface DraftInput {
   lines?: OrderLineInput[];
 }
 
-export async function listCustomers(q?: string, limit = 20): Promise<Customer[]> {
+export async function listCustomers(q?: string, limit = 20, signal?: AbortSignal): Promise<Customer[]> {
   const res = await api.get<{ customers: Customer[] }>("/customers", {
     query: { q: q?.trim() || undefined, limit },
+    signal,
   });
   return res.customers;
 }
@@ -146,22 +147,25 @@ export async function createCustomer(body: CustomerInput, idempotencyKey?: strin
   return api.post<Customer>("/customers", body, { idempotencyKey });
 }
 
-export async function listOrders(params?: {
-  q?: string;
-  sales_status?: SalesStatus;
-  fulfillment_status?: FulfillmentStatus;
-  delivery_status?: DeliveryStatus;
-  payment_status?: PaymentStatus;
-  store_id?: string;
-  source_channel?: SourceChannel;
-  limit?: number;
-}): Promise<OrderSummary[]> {
-  const res = await api.get<{ orders?: OrderSummary[] }>("/orders", { query: params });
+export async function listOrders(
+  params?: {
+    q?: string;
+    sales_status?: SalesStatus;
+    fulfillment_status?: FulfillmentStatus;
+    delivery_status?: DeliveryStatus;
+    payment_status?: PaymentStatus;
+    store_id?: string;
+    source_channel?: SourceChannel;
+    limit?: number;
+  },
+  signal?: AbortSignal,
+): Promise<OrderSummary[]> {
+  const res = await api.get<{ orders?: OrderSummary[] }>("/orders", { query: params, signal });
   return Array.isArray(res.orders) ? res.orders : [];
 }
 
-export async function getOrder(orderId: string): Promise<OrderDetail> {
-  return api.get<OrderDetail>(`/orders/${orderId}`);
+export async function getOrder(orderId: string, signal?: AbortSignal): Promise<OrderDetail> {
+  return api.get<OrderDetail>(`/orders/${orderId}`, { signal });
 }
 
 export async function createDraftOrder(body: DraftInput, idempotencyKey?: string): Promise<OrderDetail> {

@@ -21,6 +21,11 @@ import type { OrderSummary, SalesStatus } from "@/lib/orders";
 import styles from "./orders.module.css";
 
 const STATUS_FILTERS: Array<SalesStatus | "all"> = ["all", "draft", "confirmed", "cancelled"];
+const SEARCH_DEBOUNCE_MS = 250;
+
+function isAbortError(err: unknown): boolean {
+  return (err instanceof DOMException || err instanceof Error) && err.name === "AbortError";
+}
 
 function toneForSales(status: SalesStatus): "ok" | "warn" | "bad" | "neutral" {
   if (status === "confirmed") return "ok";
@@ -35,6 +40,7 @@ export function OrdersList() {
   const stores = useMeStores();
 
   const [q, setQ] = useState("");
+  const [debouncedQ, setDebouncedQ] = useState("");
   const [salesFilter, setSalesFilter] = useState<SalesStatus | "all">("all");
   const [storeFilter, setStoreFilter] = useState("");
   const [orders, setOrders] = useState<OrderSummary[]>([]);
@@ -44,28 +50,38 @@ export function OrdersList() {
   const [refreshTick, setRefreshTick] = useState(0);
 
   useEffect(() => {
-    let active = true;
-    listOrders({
-      q: q.trim() || undefined,
-      sales_status: salesFilter === "all" ? undefined : salesFilter,
-      store_id: storeFilter || undefined,
-      limit: 40,
-    })
+    const trimmed = q.trim();
+    if (trimmed === debouncedQ) return;
+    const timer = setTimeout(() => setDebouncedQ(trimmed), SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [q, debouncedQ]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    listOrders(
+      {
+        q: debouncedQ || undefined,
+        sales_status: salesFilter === "all" ? undefined : salesFilter,
+        store_id: storeFilter || undefined,
+        limit: 40,
+      },
+      controller.signal,
+    )
       .then((list) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         setOrders(list);
         setError(null);
         setLoading(false);
       })
       .catch((err) => {
-        if (!active) return;
+        if (controller.signal.aborted || isAbortError(err)) return;
         setError(errorMessage(tErrors, err));
         setLoading(false);
       });
     return () => {
-      active = false;
+      controller.abort();
     };
-  }, [q, salesFilter, storeFilter, refreshTick, tErrors]);
+  }, [debouncedQ, salesFilter, storeFilter, refreshTick, tErrors]);
 
   const reload = () => {
     setLoading(true);

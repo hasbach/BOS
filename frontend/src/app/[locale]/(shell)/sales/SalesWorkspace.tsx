@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useLocale, useTranslations } from "next-intl";
 
@@ -56,6 +56,11 @@ interface DraftLineLocal {
 }
 
 const CHANNELS: SourceChannel[] = ["whatsapp", "instagram", "facebook", "phone", "in_person", "other"];
+const SEARCH_DEBOUNCE_MS = 250;
+
+function isAbortError(err: unknown): boolean {
+  return (err instanceof DOMException || err instanceof Error) && err.name === "AbortError";
+}
 
 export function SalesWorkspace({ top }: { top?: ReactNode }) {
   const t = useTranslations("sales");
@@ -130,17 +135,47 @@ export function SalesWorkspace({ top }: { top?: ReactNode }) {
     [stores],
   );
 
+  const customerSearchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const customerSearchAbort = useRef<AbortController | null>(null);
+  const productSearchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const productSearchAbort = useRef<AbortController | null>(null);
+
+  const cancelCustomerSearch = useCallback(() => {
+    if (customerSearchTimer.current !== null) {
+      clearTimeout(customerSearchTimer.current);
+      customerSearchTimer.current = null;
+    }
+    customerSearchAbort.current?.abort();
+    customerSearchAbort.current = null;
+  }, []);
+
+  const cancelProductSearch = useCallback(() => {
+    if (productSearchTimer.current !== null) {
+      clearTimeout(productSearchTimer.current);
+      productSearchTimer.current = null;
+    }
+    productSearchAbort.current?.abort();
+    productSearchAbort.current = null;
+  }, []);
+
   useEffect(() => {
-    let active = true;
-    listOrders({ sales_status: "draft", limit: 20 })
+    return () => {
+      cancelCustomerSearch();
+      cancelProductSearch();
+    };
+  }, [cancelCustomerSearch, cancelProductSearch]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    listOrders({ sales_status: "draft", limit: 20 }, controller.signal)
       .then((list) => {
-        if (active) setDrafts(list);
+        if (!controller.signal.aborted) setDrafts(list);
       })
       .catch(() => {
         // Ignore background list errors; actions surface errors directly.
       });
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [draftsTick]);
 
@@ -212,20 +247,32 @@ export function SalesWorkspace({ top }: { top?: ReactNode }) {
     }
   };
 
-  const handleCustomerSearch = async (query: string) => {
+  const handleCustomerSearch = (query: string) => {
     setCustomerQuery(query);
-    if (!query.trim()) {
+    cancelCustomerSearch();
+    const trimmed = query.trim();
+    if (!trimmed) {
       setCustomerResults([]);
       return;
     }
-    try {
-      setCustomerResults(await listCustomers(query, 8));
-    } catch {
-      setCustomerResults([]);
-    }
+    customerSearchTimer.current = setTimeout(() => {
+      customerSearchTimer.current = null;
+      const controller = new AbortController();
+      customerSearchAbort.current = controller;
+      listCustomers(trimmed, 8, controller.signal)
+        .then((results) => {
+          if (controller.signal.aborted) return;
+          setCustomerResults(results);
+        })
+        .catch((err) => {
+          if (controller.signal.aborted || isAbortError(err)) return;
+          setCustomerResults([]);
+        });
+    }, SEARCH_DEBOUNCE_MS);
   };
 
   const selectCustomer = (c: Customer) => {
+    cancelCustomerSearch();
     setCustomerId(c.id);
     setCustomerName(c.name);
     setCustomerPhone(c.phone);
@@ -261,18 +308,28 @@ export function SalesWorkspace({ top }: { top?: ReactNode }) {
     }
   };
 
-  const handleProductSearch = async (query: string) => {
+  const handleProductSearch = (query: string) => {
     setProductQuery(query);
-    if (!query.trim()) {
+    cancelProductSearch();
+    const trimmed = query.trim();
+    if (!trimmed) {
       setProductResults([]);
       return;
     }
-    try {
-      const page = await listProducts({ q: query });
-      setProductResults(page.items.slice(0, 8));
-    } catch {
-      setProductResults([]);
-    }
+    productSearchTimer.current = setTimeout(() => {
+      productSearchTimer.current = null;
+      const controller = new AbortController();
+      productSearchAbort.current = controller;
+      listProducts({ q: trimmed }, controller.signal)
+        .then((page) => {
+          if (controller.signal.aborted) return;
+          setProductResults(page.items.slice(0, 8));
+        })
+        .catch((err) => {
+          if (controller.signal.aborted || isAbortError(err)) return;
+          setProductResults([]);
+        });
+    }, SEARCH_DEBOUNCE_MS);
   };
 
   const loadProductVariants = async (productId: string) => {
@@ -305,6 +362,7 @@ export function SalesWorkspace({ top }: { top?: ReactNode }) {
         available_stock: variant.stock.available,
       },
     ]);
+    cancelProductSearch();
     setProductQuery("");
     setProductResults([]);
   };

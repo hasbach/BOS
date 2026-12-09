@@ -53,8 +53,8 @@ export interface WhatsAppConversationDetail extends WhatsAppConversationSummary 
   messages: WhatsAppMessage[];
 }
 
-export async function listWhatsAppConnections(): Promise<WhatsAppConnection[]> {
-  const res = await api.get<{ connections: WhatsAppConnection[] }>("/chat/connections");
+export async function listWhatsAppConnections(signal?: AbortSignal): Promise<WhatsAppConnection[]> {
+  const res = await api.get<{ connections: WhatsAppConnection[] }>("/chat/connections", { signal });
   return res.connections;
 }
 
@@ -71,9 +71,13 @@ export async function saveWhatsAppConnection(body: {
   return api.put<WhatsAppConnection>("/chat/connections", body);
 }
 
-export async function listConversations(storeId?: string): Promise<WhatsAppConversationSummary[]> {
+export async function listConversations(
+  storeId?: string,
+  signal?: AbortSignal,
+): Promise<WhatsAppConversationSummary[]> {
   const res = await api.get<{ conversations: WhatsAppConversationSummary[] }>("/chat/conversations", {
     query: { store_id: storeId || undefined },
+    signal,
   });
   return res.conversations;
 }
@@ -86,8 +90,11 @@ export async function openConversation(body: {
   return api.post<WhatsAppConversationDetail>("/chat/conversations", body);
 }
 
-export async function getConversation(conversationId: string): Promise<WhatsAppConversationDetail> {
-  return api.get<WhatsAppConversationDetail>(`/chat/conversations/${conversationId}`);
+export async function getConversation(
+  conversationId: string,
+  signal?: AbortSignal,
+): Promise<WhatsAppConversationDetail> {
+  return api.get<WhatsAppConversationDetail>(`/chat/conversations/${conversationId}`, { signal });
 }
 
 export async function sendChatMessage(
