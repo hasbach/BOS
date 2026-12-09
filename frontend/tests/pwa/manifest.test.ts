@@ -67,6 +67,8 @@ function loadWorker() {
     return {
       match: async (request: { url: string }) => entries.get(request.url),
       put: async (request: { url: string }, response: unknown) => void entries.set(request.url, response),
+      keys: async () => [...entries.keys()].map((url) => ({ url })),
+      delete: async (request: { url: string }) => entries.delete(request.url),
       addAll: async () => undefined,
     };
   };
@@ -153,6 +155,25 @@ describe("service worker", () => {
     await fire(listeners, url);
     await fire(listeners, url);
     expect(fetched.filter((fetchedUrl) => fetchedUrl === url)).toHaveLength(1);
+  });
+
+  it("serves /icons/* with stale-while-revalidate", async () => {
+    const { listeners, fetched } = loadWorker();
+    const url = `${origin}/icons/icon-192.png`;
+    await fire(listeners, url);
+    await fire(listeners, url);
+    expect(fetched.filter((fetchedUrl) => fetchedUrl === url)).toHaveLength(2);
+  });
+
+  it("caps /_next/static/ cache entries and evicts the oldest", async () => {
+    const { listeners, stored } = loadWorker();
+    for (let i = 0; i < 125; i += 1) {
+      await fire(listeners, `${origin}/_next/static/chunks/chunk-${i}.js`);
+    }
+    const entries = [...(stored.get("bos-shell-v1")?.keys() ?? [])];
+    expect(entries).toHaveLength(120);
+    expect(entries).not.toContain(`${origin}/_next/static/chunks/chunk-0.js`);
+    expect(entries).toContain(`${origin}/_next/static/chunks/chunk-124.js`);
   });
 
   it("removes caches of older versions when it activates", async () => {

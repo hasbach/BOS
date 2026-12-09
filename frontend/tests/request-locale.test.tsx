@@ -7,6 +7,7 @@ const setRequestLocale = vi.fn();
 
 vi.mock("next-intl/server", () => ({
   setRequestLocale: (locale: string) => setRequestLocale(locale),
+  getMessages: async () => ar,
   getTranslations: async () => (key: string) => key,
   // The real helper returns the config function unchanged.
   getRequestConfig: (config: unknown) => config,

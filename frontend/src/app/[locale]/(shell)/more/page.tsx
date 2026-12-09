@@ -2,6 +2,7 @@ import { hasLocale } from "next-intl";
 import { setRequestLocale } from "next-intl/server";
 import { notFound } from "next/navigation";
 
+import { ScopedMessages } from "@/components/ScopedMessages";
 import { routing } from "@/i18n/routing";
 import { titleFrom } from "@/lib/metadata";
 
@@ -14,5 +15,9 @@ export default async function MorePage({ params }: { params: Promise<{ locale: s
   if (!hasLocale(routing.locales, locale)) notFound();
   setRequestLocale(locale);
 
-  return <MoreMenu />;
+  return (
+    <ScopedMessages locale={locale} namespaces={["more", "staff.role", "reports.title"]}>
+      <MoreMenu />
+    </ScopedMessages>
+  );
 }
