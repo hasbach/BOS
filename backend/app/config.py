@@ -35,6 +35,19 @@ def _hops(name: str) -> int:
     return int(raw)
 
 
+def _int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise ConfigError(f"{name} must be an integer >= {minimum}") from None
+    if value < minimum:
+        raise ConfigError(f"{name} must be an integer >= {minimum}")
+    return value
+
+
 ENVIRONMENTS = ("development", "staging", "production")
 MIN_SECRET_KEY_LENGTH = 32
 
@@ -88,6 +101,10 @@ class Config:
     # development | staging | production (BOS_ENVIRONMENT; unset = production).
     environment: str = "production"
     whatsapp_app_secret: str = field(default="", repr=False)
+    db_pool_size: int = 10
+    db_max_overflow: int = 5
+    db_pool_recycle: int = 1800
+    db_pool_timeout: int = 10
 
     @classmethod
     def from_env(cls, *, testing: bool = False) -> Config:
@@ -132,4 +149,8 @@ class Config:
             mail_outbox_dir=mail_outbox_dir,
             environment=environment,
             whatsapp_app_secret=os.environ.get("BOS_WHATSAPP_APP_SECRET", "").strip(),
+            db_pool_size=_int("BOS_DB_POOL_SIZE", 10, minimum=1),
+            db_max_overflow=_int("BOS_DB_MAX_OVERFLOW", 5, minimum=0),
+            db_pool_recycle=_int("BOS_DB_POOL_RECYCLE", 1800, minimum=1),
+            db_pool_timeout=_int("BOS_DB_POOL_TIMEOUT", 10, minimum=1),
         )

@@ -598,7 +598,7 @@ def send_code(app: Flask, pending: PendingCode) -> None:
                 code=pending.code,
                 minutes=CODE_MINUTES,
             )
-            get_mailer(app).send(
+            get_mailer(app).send_async(
                 pending.email,
                 CODE_SUBJECTS[pending.locale],
                 body,

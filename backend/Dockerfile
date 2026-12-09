@@ -21,4 +21,4 @@ RUN useradd --create-home bos && mkdir -p /data/uploads && chown -R bos /data/up
 USER bos
 
 EXPOSE 8000
-CMD ["flask", "--app", "app:create_app", "run", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "4", "--threads", "2", "--worker-class", "gthread", "--max-requests", "1000", "--max-requests-jitter", "100", "--timeout", "30", "--keep-alive", "5", "app:create_app()"]

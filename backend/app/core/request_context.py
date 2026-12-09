@@ -310,37 +310,36 @@ def _find_session(db: Session, *, ops_area: bool) -> SessionRecord | None:
 def _load_user(db: Session, record: SessionRecord) -> UserPrincipal:
     assert record.user_id is not None and record.tenant_id is not None
     enter_tenant(db, record.tenant_id)
-    user = db.execute(
+    row = db.execute(
         text(
-            "SELECT id, name, locale, roles, all_stores, status FROM users "
-            "WHERE id = :id AND tenant_id = :tenant_id"
+            "SELECT u.id, u.name, u.locale, u.roles, u.all_stores, u.status, "
+            "t.status AS tenant_status, "
+            "CASE WHEN u.all_stores THEN ARRAY[]::uuid[] "
+            "ELSE ARRAY(SELECT us.store_id FROM user_stores us WHERE us.user_id = u.id) "
+            "END AS store_ids "
+            "FROM users u "
+            "JOIN tenants t ON t.id = u.tenant_id "
+            "WHERE u.id = :id AND u.tenant_id = :tenant_id"
         ),
         {"id": record.user_id, "tenant_id": record.tenant_id},
     ).one_or_none()
-    if user is None or user.status != "active":
+    if row is None or row.status != "active":
         _revoke(record)
         raise _unauthenticated()
-    tenant_status = db.execute(
-        text("SELECT status FROM tenants WHERE id = :id"), {"id": record.tenant_id}
-    ).scalar_one_or_none()
-    if tenant_status is None:
-        raise _unauthenticated()
-    if tenant_status == "suspended":
+    if row.tenant_status == "suspended":
         raise ApiError(403, "business_suspended", "This business is suspended")
-    if tenant_status != "active":
+    if row.tenant_status != "active":
         raise ApiError(403, "business_pending", "This business is not active yet")
-    store_ids = db.execute(
-        text("SELECT store_id FROM user_stores WHERE user_id = :id"), {"id": record.user_id}
-    ).scalars()
-    roles = frozenset(Role(role) for role in user.roles)
+    roles = frozenset(Role(role) for role in row.roles)
+    store_ids = frozenset(row.store_ids or ())
     return UserPrincipal(
         session_id=record.id,
         user_id=record.user_id,
         tenant_id=record.tenant_id,
-        name=user.name,
-        locale=user.locale,
+        name=row.name,
+        locale=row.locale,
         roles=roles,
-        access=Access(roles=roles, all_stores=user.all_stores, store_ids=frozenset(store_ids)),
+        access=Access(roles=roles, all_stores=row.all_stores, store_ids=store_ids),
     )
 
 

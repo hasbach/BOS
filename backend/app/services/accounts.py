@@ -97,11 +97,12 @@ def sign_in(
     with transaction(engine) as db:
         blocked = limiter.sign_in_blocked(db, key, ip)
         owner = None if blocked or kind is None else lookup_identifier(db, kind, key)
-    password_ok = verify_password(owner.password_hash if owner else _dummy_hash(), password)
     if blocked:
-        # Not recorded again: the password was never really checked.
+        # Short-circuit before Argon2id so an already-blocked identifier/IP cannot amplify
+        # memory/CPU load (64 MiB/req). Not recorded again: the password was never checked.
         log.info("sign-in refused: identifier temporarily blocked")
         raise invalid_credentials()
+    password_ok = verify_password(owner.password_hash if owner else _dummy_hash(), password)
 
     credentials_ok = owner is not None and password_ok and owner.user_status == "active"
     with transaction(engine) as db:
@@ -216,9 +217,9 @@ def operator_sign_in(
                 ),
                 {"email": address},
             ).one_or_none()
-    password_ok = verify_password(row.password_hash if row else _dummy_hash(), password)
     if blocked:
         raise invalid_credentials()
+    password_ok = verify_password(row.password_hash if row else _dummy_hash(), password)
     allowed = get_config(current_app).operator_emails
     success = row is not None and password_ok and row.is_active and row.email in allowed
     with transaction(engine) as db:
@@ -369,7 +370,7 @@ def _send_password_reset(engine: Engine, pending: PendingReset) -> None:
     body = render_template(
         f"email/password_reset.{locale}.txt", name=user.name, link=link.url, minutes=60
     )
-    get_mailer(current_app).send(
+    get_mailer(current_app).send_async(
         address, RESET_SUBJECTS[locale], body, tenant_id=owner.tenant_id, purpose="password_reset"
     )
 
