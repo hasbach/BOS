@@ -2,10 +2,13 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { EmployeesList } from "@/app/[locale]/(shell)/more/employees/EmployeesList";
+import { EmployeeDetail } from "@/app/[locale]/(shell)/more/employees/[userId]/EmployeeDetail";
+import { InvitationDetail } from "@/app/[locale]/(shell)/more/employees/invitations/[invitationId]/InvitationDetail";
 import { SettingsForm } from "@/app/[locale]/(shell)/more/settings/SettingsForm";
 import { StoresList } from "@/app/[locale]/(shell)/more/stores/StoresList";
 import { LowStockRow } from "@/app/[locale]/(shell)/sales/LowStockRow";
 import { TabPlaceholder } from "@/app/[locale]/(shell)/TabPlaceholder";
+import { BusinessSettingsProvider, useBusinessSettings } from "@/components/BusinessSettingsProvider";
 import type { Business } from "@/lib/business";
 import type { Seed } from "@/lib/seed";
 
@@ -58,6 +61,52 @@ describe("screens seeded by the server", () => {
     await settle();
     expect(gets(calls, "/api/v1/staff")).toHaveLength(0);
     expect(gets(calls, "/api/v1/stores")).toHaveLength(0);
+  });
+
+  it("employee detail: shows the employee at once and loads neither /staff nor /stores", async () => {
+    const calls = api();
+    renderAs(<EmployeeDetail userId="u-dana" initial={seed(LIST())} initialStores={seed([STORE_A, STORE_B])} />);
+    expect(screen.getByRole("heading", { level: 1, name: "Dana Demo" })).toBeInTheDocument();
+    await settle();
+    expect(gets(calls, "/api/v1/staff")).toHaveLength(0);
+    expect(gets(calls, "/api/v1/stores")).toHaveLength(0);
+  });
+
+  it("invitation detail: shows the invitation at once and loads neither /staff nor /stores", async () => {
+    const calls = api();
+    renderAs(<InvitationDetail invitationId="inv-hadi" initial={seed(LIST())} initialStores={seed([STORE_A, STORE_B])} />);
+    expect(screen.getByRole("heading", { level: 1, name: "Hadi Demo" })).toBeInTheDocument();
+    await settle();
+    expect(gets(calls, "/api/v1/staff")).toHaveLength(0);
+    expect(gets(calls, "/api/v1/stores")).toHaveLength(0);
+  });
+
+  it("business settings provider: deduplicates GET /business and updates on SettingsForm save", async () => {
+    const calls = mockApi((call) => {
+      if (call.method === "GET" && call.url === "/api/v1/business") return reply(200, { ...BUSINESS, low_stock_default: 4 });
+      if (call.method === "PATCH" && call.url === "/api/v1/business") return reply(200, { ...BUSINESS, usd_lbp_rate: "90000.00", low_stock_default: 7 });
+      return reply(404);
+    });
+    function Reader({ id }: { id: string }) {
+      const { rate, lowDefault } = useBusinessSettings();
+      return <p data-testid={id}>{`${rate ?? "none"}|${lowDefault ?? "none"}`}</p>;
+    }
+    renderAs(
+      <BusinessSettingsProvider>
+        <Reader id="a" />
+        <Reader id="b" />
+        <SettingsForm initial={seed({ ...BUSINESS, low_stock_default: 4 })} />
+      </BusinessSettingsProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("a")).toHaveTextContent("89500.00|4"));
+    expect(screen.getByTestId("b")).toHaveTextContent("89500.00|4");
+    expect(gets(calls, "/api/v1/business")).toHaveLength(1);
+
+    fireEvent.change(screen.getByLabelText("Exchange rate: LBP for 1 USD"), { target: { value: "90000" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(screen.getByTestId("a")).toHaveTextContent("90000.00|7"));
+    expect(screen.getByTestId("b")).toHaveTextContent("90000.00|7");
+    expect(gets(calls, "/api/v1/business")).toHaveLength(1);
   });
 
   it("stores: shows the list at once and does not load /stores", async () => {

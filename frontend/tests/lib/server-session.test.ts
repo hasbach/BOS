@@ -32,19 +32,32 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("server-side screen data", () => {
-  it("loads the list for a person with the permission, in their language", async () => {
-    expect(await getServerStaff("en")).toEqual(LIST());
-    expect(urls).toEqual(["/api/v1/me", "/api/v1/staff"]);
+  it("loads /me and the list concurrently for a person with the permission, in their language", async () => {
+    let releaseMe!: (response: Response) => void;
+    let releaseStaff!: (response: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        urls.push(url.replace(/^https?:\/\/[^/]+/, ""));
+        if (url.endsWith("/api/v1/me")) return new Promise<Response>((resolve) => { releaseMe = resolve; });
+        if (url.endsWith("/api/v1/staff")) return new Promise<Response>((resolve) => { releaseStaff = resolve; });
+        return Promise.resolve(new Response("{}", { status: 404 }));
+      }),
+    );
+
+    const pending = getServerStaff("en");
+    await vi.waitFor(() => expect(urls).toEqual(["/api/v1/me", "/api/v1/staff"]));
+    releaseMe(new Response(JSON.stringify(me), { status: 200 }));
+    releaseStaff(new Response(JSON.stringify(LIST()), { status: 200 }));
+    expect(await pending).toEqual(LIST());
   });
 
-  it("asks nothing for a screen the person may not see", async () => {
+  it("discards data for a screen the person may not see", async () => {
     expect(await getServerBusiness("en")).toBeNull();
-    expect(urls).toEqual(["/api/v1/me"]);
   });
 
-  it("asks nothing when the address has another language (the guard moves the page first)", async () => {
+  it("discards data when the address has another language (the guard moves the page first)", async () => {
     expect(await getServerStaff("ar")).toBeNull();
-    expect(urls).toEqual(["/api/v1/me"]);
   });
 
   it("asks nothing without a session", async () => {

@@ -2,8 +2,9 @@ import { render, screen, waitFor } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { SessionGuard } from "@/components/SessionGuard";
+import { SessionGuard, SyncServerMe } from "@/components/SessionGuard";
 import { StoresProvider, useMeStores, useStoreChoices } from "@/components/StoresProvider";
+import type { Seed } from "@/lib/seed";
 import type { Me } from "@/lib/types";
 
 import { mockApi, networkFailure, reply } from "../helpers/fetch";
@@ -103,5 +104,44 @@ describe("store lists after GET /me is refreshed", () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(screen.getByTestId("pills")).toHaveTextContent("Store A,Store B");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("skips browser GET /me on soft navigation when SyncServerMe supplies fresh server me", async () => {
+    const calls = mockApi(() => reply(200, agent([STORE_A, STORE_B])));
+    const fresh = agent([STORE_B]);
+    const freshSeed: Seed<Me> = { id: "server-me-1", value: fresh };
+    const view = render(
+      <SessionGuard initialMe={agent([STORE_A, STORE_B])}>
+        <Pills />
+      </SessionGuard>,
+      {
+        wrapper: ({ children }) => (
+          <NextIntlClientProvider locale="en" messages={en}>
+            {children}
+          </NextIntlClientProvider>
+        ),
+      },
+    );
+    expect(screen.getByTestId("pills")).toHaveTextContent("Store A,Store B");
+
+    // Soft-navigate to an SSR-seeded route: SyncServerMe updates me and skips browser GET /me.
+    nav.pathname = "/more/employees";
+    view.rerender(
+      <SessionGuard initialMe={agent([STORE_A, STORE_B])}>
+        <SyncServerMe seed={freshSeed} />
+        <Pills />
+      </SessionGuard>,
+    );
+    await waitFor(() => expect(screen.getByTestId("pills")).toHaveTextContent(/^Store B$/));
+    expect(meCalls(calls)).toHaveLength(0);
+
+    // Subsequent soft-navigation to an unseeded route still asks browser GET /me.
+    nav.pathname = "/orders";
+    view.rerender(
+      <SessionGuard initialMe={agent([STORE_A, STORE_B])}>
+        <Pills />
+      </SessionGuard>,
+    );
+    await waitFor(() => expect(meCalls(calls)).toHaveLength(1));
   });
 });

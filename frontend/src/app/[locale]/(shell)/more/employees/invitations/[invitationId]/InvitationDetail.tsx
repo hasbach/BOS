@@ -16,7 +16,9 @@ import { useRouter } from "@/i18n/navigation";
 import { api, isApiError } from "@/lib/api";
 import { errorMessage } from "@/lib/errors";
 import { formatDate } from "@/lib/format";
-import type { InviteResult, StaffInvitation } from "@/lib/staff";
+import type { Seed } from "@/lib/seed";
+import type { InviteResult, StaffInvitation, StaffList } from "@/lib/staff";
+import type { Store } from "@/lib/stores";
 
 import styles from "../../employees.module.css";
 import { Avatar, Contact, EMPLOYEES, NotFoundScreen, RoleChips, StaffLoader, StatusChip, StoreChips, useStaffAccess } from "../../parts";
@@ -25,9 +27,17 @@ import type { StaffContext } from "../../parts";
 type Busy = "resend" | "revoke" | null;
 
 /** Screens 64 to 68: one invitation. Resend makes a new link; Revoke (pending only) asks first. */
-export function InvitationDetail({ invitationId }: { invitationId: string }) {
+export function InvitationDetail({
+  invitationId,
+  initial,
+  initialStores,
+}: {
+  invitationId: string;
+  initial?: Seed<StaffList>;
+  initialStores?: Seed<Store[]>;
+}) {
   return (
-    <StaffLoader>
+    <StaffLoader initial={initial} initialStores={initialStores}>
       {(ctx) => {
         const invitation = ctx.list.invitations.find((i) => i.invitation_id === invitationId);
         return invitation ? <Detail invitation={invitation} ctx={ctx} /> : <NotFoundScreen />;

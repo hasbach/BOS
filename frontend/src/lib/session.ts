@@ -8,6 +8,8 @@ import type { Me, OpsMe } from "./types";
 export const MeContext = createContext<Me | null>(null);
 /** Lets a screen replace the loaded person after a confirmed change (name, phone, email). */
 export const MeSetterContext = createContext<(me: Me) => void>(() => undefined);
+/** Lets an SSR-seeded page sync its server-fetched `me` into SessionGuard and skip a duplicate browser GET /me. */
+export const ServerMeSyncContext = createContext<(me: Me, pathname: string) => void>(() => undefined);
 export const OpsMeContext = createContext<OpsMe | null>(null);
 
 /** The signed-in business user. Only valid below SessionGuard. */

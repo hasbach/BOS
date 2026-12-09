@@ -344,11 +344,16 @@ it.each(["first page", "pagination"] as const)("rejects a queued %s result after
   expect(lowQueries(calls)).toEqual(paginating ? [] : [{}]);
 });
 
-it("does not load or expose low stock to a session without stock.adjust on either route", async () => {
-  const fetch = setup(catalogStaff());
-  await open();
-  await sales();
-  expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(["/api/v1/me", "/api/v1/me"]);
+it("does not seed or expose low stock to a session without stock.adjust on either route", async () => {
+  const staff = catalogStaff();
+  setup(staff);
+  const lowStockEl = await open();
+  const salesEl = await sales();
+  const lowHtml = renderToString(<NextIntlClientProvider locale="en" messages={en}><MeContext.Provider value={staff}>{lowStockEl}</MeContext.Provider></NextIntlClientProvider>);
+  const salesHtml = renderToString(<NextIntlClientProvider locale="en" messages={en}><MeContext.Provider value={staff}>{salesEl}</MeContext.Provider></NextIntlClientProvider>);
+  expect(lowHtml).not.toContain("Blue jeans");
+  expect(salesHtml).not.toContain("Blue jeans");
+  expect(salesEl.props.children.props.top.props.seed).toBeUndefined();
 });
 
 it("does not reuse an earlier session's low-stock result on a separate request", async () => {
@@ -404,10 +409,10 @@ it("renders the localized Sales shortcut on the server and sends only count and 
   expect(lowQueries(calls)).toEqual([]);
 });
 
-it("does not fetch a shortcut for a session that cannot open the Sales tab", async () => {
-  const fetch = setup({ ...owner, tabs: ["more"] });
-  await sales();
-  expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(["/api/v1/me"]);
+it("does not seed a shortcut for a session that cannot open the Sales tab", async () => {
+  setup({ ...owner, tabs: ["more"] });
+  const element = await sales();
+  expect(element.props.children.props.top.props.seed).toBeUndefined();
 });
 
 it("does not retry a successful empty shortcut from the browser", async () => {

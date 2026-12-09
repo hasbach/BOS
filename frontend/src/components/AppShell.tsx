@@ -6,6 +6,7 @@ import { usePathname } from "@/i18n/navigation";
 import { showsTabBar } from "@/lib/tabs";
 
 import { BottomNav } from "./BottomNav";
+import { BusinessSettingsProvider } from "./BusinessSettingsProvider";
 import { InstallCard } from "./InstallCard";
 import { OfflineNotice, SuppressOfflineNotices } from "./OfflineNotice";
 import styles from "./AppShell.module.css";
@@ -24,7 +25,9 @@ export function AppShell({ children }: { children: ReactNode }) {
         <OfflineNotice />
       </div>
       <div className={styles.content}>
-        <SuppressOfflineNotices>{children}</SuppressOfflineNotices>
+        <BusinessSettingsProvider>
+          <SuppressOfflineNotices>{children}</SuppressOfflineNotices>
+        </BusinessSettingsProvider>
       </div>
       {tabs ? (
         <>

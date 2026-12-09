@@ -3,6 +3,7 @@ import { cookies } from "next/headers";
 import { catalogScreenScope } from "./catalogScreenSeed";
 import { lowStockShortcut } from "./lowStockShortcut";
 import { fetchServerData } from "./serverData";
+import type { ServerMe } from "./serverMe";
 import { getServerMe, toSeed } from "./serverSession";
 import type { LowStockPage } from "./stock";
 
@@ -20,22 +21,25 @@ function isLowStockPage(value: unknown): value is LowStockPage {
       (item.stock_state === "out" || item.stock_state === "low"));
 }
 
-/** All-stores first page, exactly as the browser loads it, using the shell's request-scoped session. */
-async function readLowStock(locale: string, sales = false) {
-  const session = await getServerMe();
+async function loadLowStockPage() {
+  return fetchServerData(await cookies(), "/catalog/low-stock", isLowStockPage, { baseUrl: process.env.BOS_API_INTERNAL_URL });
+}
+
+/** All-stores first page, loaded concurrently with the shell's request-scoped session. */
+async function readLowStock(locale: string, sales = false, sessionPromise: Promise<ServerMe> = getServerMe()) {
+  const [session, page] = await Promise.all([sessionPromise, loadLowStockPage()]);
   if (session.k !== "ready" || session.me.user.locale !== locale || !session.me.permissions.includes("stock.adjust")) return null;
   if (sales && !session.me.tabs.includes("sales")) return null;
   const scope = catalogScreenScope(session.me);
   if (scope === null) return null;
-  const page = await fetchServerData(await cookies(), "/catalog/low-stock", isLowStockPage, { baseUrl: process.env.BOS_API_INTERNAL_URL });
   return page === null ? null : { scope, data: page };
 }
 
-export async function getServerLowStock(locale: string) {
-  return toSeed(await readLowStock(locale));
+export async function getServerLowStock(locale: string, sessionPromise?: Promise<ServerMe>) {
+  return toSeed(await readLowStock(locale, false, sessionPromise));
 }
 
-export async function getServerLowStockShortcut(locale: string) {
-  const page = await readLowStock(locale, true);
+export async function getServerLowStockShortcut(locale: string, sessionPromise?: Promise<ServerMe>) {
+  const page = await readLowStock(locale, true, sessionPromise);
   return toSeed(page && { scope: page.scope, data: lowStockShortcut(page.data, locale) });
 }
