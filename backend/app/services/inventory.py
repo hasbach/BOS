@@ -505,12 +505,16 @@ class LowStockPage:
     total: int | None
 
 
-def low_stock_page(
-    db: Session, store_id: uuid.UUID | None, cursor: LowStockCursor | None
-) -> LowStockPage:
-    """Read live availability and thresholds in the caller's tenant transaction."""
+def _build_low_stock_query(
+    store_id: uuid.UUID | None, cursor: LowStockCursor | None
+) -> tuple[str, dict[str, Any]]:
     params: dict[str, Any] = {"limit": LOW_STOCK_PER_PAGE + 1}
-    clauses = ["v.status = 'active'", "p.status = 'active'", "level > 0", "available <= level"]
+    clauses = [
+        "v.status = 'active'",
+        "p.status = 'active'",
+        "stock.level > 0",
+        "stock.available <= stock.level",
+    ]
     if store_id is not None:
         clauses.append(
             "EXISTS (SELECT 1 FROM product_stores ps WHERE ps.product_id = p.id "
@@ -518,27 +522,41 @@ def low_stock_page(
         )
         params["store_id"] = store_id
     if cursor is not None:
-        clauses.append("(available, v.sku) > (:after_available, :after_sku)")
+        clauses.append("(stock.available, v.sku) > (:after_available, :after_sku)")
         params.update(after_available=cursor[0], after_sku=cursor[1])
     count_column = ", count(*) OVER () AS total" if cursor is None else ""
-    rows = db.execute(
-        text(
-            "SELECT p.id AS product_id, p.name_en, p.name_ar, v.id AS variant_id, v.sku, "  # noqa: S608
-            "  array_remove(ARRAY[o1.label, o2.label], NULL) AS option_values, "
-            "  (SELECT ph.id FROM product_photos ph WHERE ph.product_id = p.id "
-            "   ORDER BY ph.position LIMIT 1) AS main_photo_id, "
-            f"  b.on_hand, b.allocated, available, level{count_column} "
-            "FROM variants v JOIN products p ON p.id = v.product_id "
-            "JOIN stock_balances b ON b.inventory_item_id = v.inventory_item_id "
-            "JOIN tenants t ON t.id = v.tenant_id "
-            "LEFT JOIN option_values o1 ON o1.id = v.option1_value_id "
-            "LEFT JOIN option_values o2 ON o2.id = v.option2_value_id "
-            "CROSS JOIN LATERAL (SELECT b.on_hand - b.allocated AS available, "
-            "  COALESCE(v.low_stock_level, t.low_stock_default) AS level) stock "
-            f"WHERE {' AND '.join(clauses)} ORDER BY available, v.sku LIMIT :limit"
-        ),
-        params,
-    ).all()
+    outer_total = ", pg.total" if cursor is None else ""
+    sql = (
+        "WITH page AS ("  # noqa: S608
+        "  SELECT p.id AS product_id, p.name_en, p.name_ar, v.id AS variant_id, v.sku, "
+        "    v.option1_value_id, v.option2_value_id, "
+        f"    b.on_hand, b.allocated, stock.available, stock.level{count_column} "
+        "  FROM variants v JOIN products p ON p.id = v.product_id "
+        "  JOIN stock_balances b ON b.inventory_item_id = v.inventory_item_id "
+        "  JOIN tenants t ON t.id = v.tenant_id "
+        "  CROSS JOIN LATERAL (SELECT b.on_hand - b.allocated AS available, "
+        "    COALESCE(v.low_stock_level, t.low_stock_default) AS level) stock "
+        f"  WHERE {' AND '.join(clauses)} ORDER BY stock.available, v.sku LIMIT :limit"
+        ") "
+        "SELECT pg.product_id, pg.name_en, pg.name_ar, pg.variant_id, pg.sku, "
+        "  array_remove(ARRAY[o1.label, o2.label], NULL) AS option_values, "
+        "  (SELECT ph.id FROM product_photos ph WHERE ph.product_id = pg.product_id "
+        "   ORDER BY ph.position LIMIT 1) AS main_photo_id, "
+        f"  pg.on_hand, pg.allocated, pg.available, pg.level{outer_total} "
+        "FROM page pg "
+        "LEFT JOIN option_values o1 ON o1.id = pg.option1_value_id "
+        "LEFT JOIN option_values o2 ON o2.id = pg.option2_value_id "
+        "ORDER BY pg.available, pg.sku"
+    )
+    return sql, params
+
+
+def low_stock_page(
+    db: Session, store_id: uuid.UUID | None, cursor: LowStockCursor | None
+) -> LowStockPage:
+    """Read live availability and thresholds in the caller's tenant transaction."""
+    sql, params = _build_low_stock_query(store_id, cursor)
+    rows = db.execute(text(sql), params).all()
     page = rows[:LOW_STOCK_PER_PAGE]
     # A SKU is unique within the tenant; no extra tiebreaker is needed.
     next_cursor = (page[-1].available, page[-1].sku) if len(rows) > len(page) else None

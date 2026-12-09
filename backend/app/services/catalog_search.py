@@ -88,11 +88,13 @@ def _conditions(db: Session, access: Access, query: Query) -> tuple[list[str], d
         variant_status = "" if is_manager(access) else " AND sv.status = 'active'"
         conditions.append(
             # lower(...) LIKE lower(...) can use the trigram indexes (R51); same meaning.
+            # Using = ANY(ARRAY(...)) instead of correlated EXISTS lets PostgreSQL BitmapOr
+            # all four pg_trgm GIN indexes.
             "(lower(p.name_en) LIKE lower(:pattern) ESCAPE '\\' "  # noqa: S608
             "OR p.name_ar ILIKE :pattern ESCAPE '\\' "
             "OR p.code_key LIKE lower(:pattern) ESCAPE '\\' "
-            "OR EXISTS (SELECT 1 FROM variants sv WHERE sv.product_id = p.id "
-            f"AND sv.sku_key LIKE lower(:pattern) ESCAPE '\\'{variant_status}))"
+            "OR p.id = ANY(ARRAY(SELECT sv.product_id FROM variants sv "
+            f"WHERE sv.sku_key LIKE lower(:pattern) ESCAPE '\\'{variant_status})))"
         )
         params["pattern"] = f"%{escape_like(query.q)}%"
     if query.store_id is not None:

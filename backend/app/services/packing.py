@@ -122,6 +122,34 @@ def _ensure_pick_task(
     return task_id
 
 
+def _build_picklist_lines_query(
+    order_id: uuid.UUID, task_id: uuid.UUID | None
+) -> tuple[str, dict[str, Any]]:
+    if task_id is not None:
+        sql = (
+            "SELECT ol.id, ol.owning_store_id, st.name AS owning_store_name, "
+            "ol.is_custom, ol.sku, ol.title_en, ol.title_ar, ol.variant_label, "
+            "ol.custom_description, ol.photo_id, ol.quantity, "
+            "coalesce(ptl.picked_quantity, 0) AS picked_quantity, ptl.checked_at "
+            "FROM order_lines ol "
+            "JOIN stores st ON st.id = ol.owning_store_id "
+            "LEFT JOIN pick_task_lines ptl "
+            "ON ptl.order_line_id = ol.id AND ptl.pick_task_id = :ptid "
+            "WHERE ol.order_id = :oid ORDER BY ol.position ASC"
+        )
+        return sql, {"oid": order_id, "ptid": task_id}
+    sql = (
+        "SELECT ol.id, ol.owning_store_id, st.name AS owning_store_name, "
+        "ol.is_custom, ol.sku, ol.title_en, ol.title_ar, ol.variant_label, "
+        "ol.custom_description, ol.photo_id, ol.quantity, "
+        "0 AS picked_quantity, NULL::timestamptz AS checked_at "
+        "FROM order_lines ol "
+        "JOIN stores st ON st.id = ol.owning_store_id "
+        "WHERE ol.order_id = :oid ORDER BY ol.position ASC"
+    )
+    return sql, {"oid": order_id}
+
+
 def get_picklist(db: Session, access: Access, order_id: uuid.UUID) -> dict[str, Any]:
     order = db.execute(
         text(
@@ -143,19 +171,8 @@ def get_picklist(db: Session, access: Access, order_id: uuid.UUID) -> dict[str, 
     except OutOfScope:
         raise OutOfScope("order", order_id, "packing.work") from None
 
-    lines = db.execute(
-        text(
-            "SELECT ol.id, ol.owning_store_id, st.name AS owning_store_name, "
-            "ol.is_custom, ol.sku, ol.title_en, ol.title_ar, ol.variant_label, "
-            "ol.custom_description, ol.photo_id, ol.quantity, "
-            "coalesce(ptl.picked_quantity, 0) AS picked_quantity, ptl.checked_at "
-            "FROM order_lines ol "
-            "JOIN stores st ON st.id = ol.owning_store_id "
-            "LEFT JOIN pick_task_lines ptl ON ptl.order_line_id = ol.id "
-            "WHERE ol.order_id = :oid ORDER BY ol.position ASC"
-        ),
-        {"oid": order_id},
-    )
+    lines_sql, lines_params = _build_picklist_lines_query(order_id, order.task_id)
+    lines = db.execute(text(lines_sql), lines_params)
     items = [
         {
             "order_line_id": str(r.id),
