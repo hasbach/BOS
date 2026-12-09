@@ -58,6 +58,7 @@ from app.core.storage import (
     UploadRejected,
     prepare_logo,
     storage_for,
+    stream_file,
 )
 from app.errors import ApiError
 from app.services import stores
@@ -190,29 +191,32 @@ def get_logo(store_id: uuid.UUID) -> ResponseReturnValue:
         found = stores.logo(request_db(), store_id)
     if found.store_status != "active" and "store.manage" not in user.access.permissions:
         not_found_in_store(store_id, "store.view")
-    if found.storage_path is None:
+    if found.storage_path is None or found.logo_file_id is None:
         raise _not_found()
-    data = _read(found.storage_path, user.tenant_id)
-    response = Response(data, mimetype="image/webp")
+    if request.if_none_match.contains(str(found.logo_file_id)):
+        response = Response(status=304)
+    else:
+        response = _open_logo(found.storage_path, user.tenant_id)
+        response.headers["Content-Security-Policy"] = "default-src 'none'"
+    response.set_etag(str(found.logo_file_id))
     response.headers["Cache-Control"] = "private, no-cache"
     response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Content-Security-Policy"] = "default-src 'none'"
     return response
 
 
-def _read(path: str, tenant_id: uuid.UUID) -> bytes:
+def _open_logo(path: str, tenant_id: uuid.UUID) -> Response:
     if not path.startswith(f"tenant/{tenant_id}/"):
         log.error("store logo path of another tenant refused")
         raise _not_found()
     try:
-        with storage_for(current_app).open(path) as stored:
-            return stored.read()
+        stored = storage_for(current_app).open(path)
     except FileNotFoundError:
         log.warning("store logo file is missing from storage")
         raise _not_found() from None
     except StorageError:
         log.error("store logo has an invalid storage path")
         raise _not_found() from None
+    return stream_file(stored, mimetype="image/webp")
 
 
 @bp.delete("/stores/<uuid:store_id>/logo")

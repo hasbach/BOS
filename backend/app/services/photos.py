@@ -20,7 +20,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -178,26 +178,42 @@ def purge_staged(db: Session) -> Purged:
 
 
 @dataclass(frozen=True)
-class PhotoFiles:
+class PhotoFile:
     product_id: uuid.UUID | None
-    thumb_file_id: uuid.UUID
-    thumb_path: str
-    large_file_id: uuid.UUID
-    large_path: str
+    file_id: uuid.UUID
+    storage_path: str
+    visible: bool
 
 
-def find(db: Session, photo_id: uuid.UUID) -> PhotoFiles | None:
-    row = db.execute(
-        text(
-            "SELECT p.product_id, p.thumb_file_id, t.storage_path AS thumb_path, "
-            "p.large_file_id, l.storage_path AS large_path FROM product_photos p "
-            "JOIN files t ON t.id = p.thumb_file_id JOIN files l ON l.id = p.large_file_id "
+def find(
+    db: Session,
+    photo_id: uuid.UUID,
+    size: Literal["thumb", "large"],
+    *,
+    visibility: tuple[str, dict[str, Any]] = ("true", {}),
+) -> PhotoFile | None:
+    file_col = "thumb_file_id" if size == "thumb" else "large_file_id"
+    condition, params = visibility
+    if condition == "true":
+        query = (
+            f"SELECT p.product_id, p.{file_col} AS file_id, f.storage_path, true AS visible "  # noqa: S608
+            f"FROM product_photos p JOIN files f ON f.id = p.{file_col} "
             "WHERE p.id = :id"
-        ),
-        {"id": photo_id},
-    ).one_or_none()
+        )
+    else:
+        query = (
+            f"SELECT p.product_id, p.{file_col} AS file_id, f.storage_path, "  # noqa: S608
+            f"(p.product_id IS NOT NULL AND ({condition})) AS visible "
+            f"FROM product_photos p JOIN files f ON f.id = p.{file_col} "
+            "LEFT JOIN products pr ON pr.id = p.product_id "
+            "WHERE p.id = :id"
+        )
+    row = db.execute(text(query), {"id": photo_id, **params}).one_or_none()
     if row is None:
         return None
-    return PhotoFiles(
-        row.product_id, row.thumb_file_id, row.thumb_path, row.large_file_id, row.large_path
+    return PhotoFile(
+        product_id=row.product_id,
+        file_id=row.file_id,
+        storage_path=row.storage_path,
+        visible=bool(row.visible),
     )

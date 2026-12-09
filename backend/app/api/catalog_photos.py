@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from typing import Literal
 
 from flask import Blueprint, Response, current_app, jsonify, request
 from flask.typing import ResponseReturnValue
@@ -36,6 +37,7 @@ from app.core.storage import (
     UploadRejected,
     prepare_product_photo,
     storage_for,
+    stream_file,
 )
 from app.errors import ApiError
 from app.services import catalog, photos
@@ -102,47 +104,48 @@ def _delete_on_rollback(storage: Storage, path: str) -> None:
 @bp.get("/catalog/photos/<uuid:photo_id>/<size>")
 @require("catalog.view", store_filtered=True)
 def get_photo(photo_id: uuid.UUID, size: str) -> ResponseReturnValue:
-    if size not in SIZES:
+    if size == "thumb":
+        photo_size: Literal["thumb", "large"] = "thumb"
+    elif size == "large":
+        photo_size = "large"
+    else:
         raise _not_found()
     user = current_user()
     db = request_db()
-    found = photos.find(db, photo_id)
+    found = photos.find(
+        db,
+        photo_id,
+        photo_size,
+        visibility=catalog.visible_products(user.access, alias="pr"),
+    )
     if found is None:
         not_found_in_tenant("product_photo", photo_id)
     if found.product_id is None:
         if not catalog.is_manager(user.access):
             not_found_in_scope("product_photo", photo_id, "catalog.view")
-    else:
-        try:
-            catalog.check_visible(db, found.product_id, user.access)
-        except catalog.OutOfScope:
-            not_found_in_scope("product", found.product_id, "catalog.view")
+    elif not found.visible:
+        not_found_in_scope("product", found.product_id, "catalog.view")
 
-    file_id, path = (
-        (found.thumb_file_id, found.thumb_path)
-        if size == "thumb"
-        else (found.large_file_id, found.large_path)
-    )
-    if request.if_none_match.contains(str(file_id)):
+    if request.if_none_match.contains(str(found.file_id)):
         response = Response(status=304)
     else:
-        response = Response(_read(path, user.tenant_id), mimetype="image/webp")
+        response = _open_photo(found.storage_path, user.tenant_id)
         response.headers["Content-Security-Policy"] = "default-src 'none'"
-    response.set_etag(str(file_id))
+    response.set_etag(str(found.file_id))
     response.headers["Cache-Control"] = CACHE_CONTROL
     return response
 
 
-def _read(path: str, tenant_id: uuid.UUID) -> bytes:
+def _open_photo(path: str, tenant_id: uuid.UUID) -> Response:
     if not path.startswith(f"tenant/{tenant_id}/"):
         log.error("product photo path of another tenant refused")
         raise _not_found()
     try:
-        with storage_for(current_app).open(path) as stored:
-            return stored.read()
+        stored = storage_for(current_app).open(path)
     except FileNotFoundError:
         log.warning("product photo file is missing from storage")
         raise _not_found() from None
     except StorageError:
         log.error("product photo has an invalid storage path")
         raise _not_found() from None
+    return stream_file(stored, mimetype="image/webp")

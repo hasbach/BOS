@@ -39,8 +39,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Literal, Protocol
 
-from flask import Flask
+from flask import Flask, Response, request
 from PIL import Image, ImageOps, UnidentifiedImageError
+from werkzeug.wsgi import wrap_file
 
 # Upload limits per kind, checked before anything is decoded.
 LOGO_MAX_BYTES = 2 * 1024 * 1024
@@ -92,11 +93,12 @@ class LocalDiskStorage:
 
     def __init__(self, root: str | os.PathLike[str]) -> None:
         self.root = Path(root)
+        self._resolved_root = self.root.resolve()
 
     def _full_path(self, path: str) -> Path:
         if not isinstance(path, str) or not _PATH.fullmatch(path):
             raise StorageError("not a storage path")
-        root = self.root.resolve()
+        root = self._resolved_root
         candidate = root / path
         full = candidate.resolve()
         if full.is_relative_to(root):
@@ -138,7 +140,31 @@ def storage_for(app: Flask) -> Storage:
         return override  # type: ignore[no-any-return]
     from app import get_config
 
-    return LocalDiskStorage(get_config(app).upload_dir)
+    upload_dir = get_config(app).upload_dir
+    cache: dict[str, LocalDiskStorage] = app.extensions.setdefault("bos_storage_cache", {})
+    cached = cache.get(upload_dir)
+    if cached is None:
+        cached = LocalDiskStorage(upload_dir)
+        cache[upload_dir] = cached
+    return cached
+
+
+def stream_file(stored: BinaryIO, *, mimetype: str) -> Response:
+    """Stream an open storage file handle as a WSGI response, closing it on completion."""
+    try:
+        size: int | None = os.fstat(stored.fileno()).st_size
+    except (AttributeError, OSError, io.UnsupportedOperation):
+        size = None
+    try:
+        wrapped = wrap_file(request.environ, stored)
+        response = Response(wrapped, mimetype=mimetype, direct_passthrough=True)
+        response.call_on_close(stored.close)
+        if size is not None:
+            response.content_length = size
+        return response
+    except BaseException:
+        stored.close()
+        raise
 
 
 # ---- images -----------------------------------------------------------------------------------
@@ -174,22 +200,25 @@ def _decode(data: bytes, max_bytes: int, largest_side: int) -> Image.Image:
         raise UploadRejected("file_not_image") from None
 
 
-def _webp(image: Image.Image, side: int, quality: int) -> tuple[bytes, tuple[int, int]]:
-    """``image`` shrunk to fit ``side`` x ``side`` (never enlarged), as a metadata-free WebP."""
-    fitted = image.copy()
-    fitted.thumbnail((side, side), Image.Resampling.LANCZOS)
-    clean = Image.new(fitted.mode, fitted.size)  # pixels only: no metadata is carried over
-    clean.paste(fitted)
+def _resize(image: Image.Image, side: int) -> Image.Image:
+    """Return a metadata-free image shrunk to fit ``side`` x ``side`` (never enlarged)."""
+    image.thumbnail((side, side), Image.Resampling.LANCZOS)
+    clean = Image.new(image.mode, image.size)  # pixels only: no metadata is carried over
+    clean.paste(image)
+    return clean
+
+
+def _encode_webp(image: Image.Image, quality: int) -> bytes:
+    """Encode ``image`` as WebP."""
     out = io.BytesIO()
-    clean.save(out, format="WEBP", quality=quality, method=4)
-    return out.getvalue(), clean.size
+    image.save(out, format="WEBP", quality=quality, method=4)
+    return out.getvalue()
 
 
 def prepare_logo(data: bytes) -> bytes:
     """The upload as a clean WebP of at most 512x512, or ``UploadRejected`` (2 MB limit)."""
     image = _decode(data, LOGO_MAX_BYTES, LOGO_MAX_SIDE)
-    logo, _ = _webp(image, LOGO_MAX_SIDE, LOGO_QUALITY)
-    return logo
+    return _encode_webp(_resize(image, LOGO_MAX_SIDE), LOGO_QUALITY)
 
 
 @dataclass(frozen=True)
@@ -205,6 +234,9 @@ class PreparedPhoto:
 def prepare_product_photo(data: bytes) -> PreparedPhoto:
     """Thumbnail (fits 320x320) and large (fits 1080x1080) WebP at quality 80 (5 MB limit)."""
     image = _decode(data, PRODUCT_PHOTO_MAX_BYTES, PHOTO_LARGE_SIDE)
-    large, (width, height) = _webp(image, PHOTO_LARGE_SIDE, PHOTO_QUALITY)
-    thumb, _ = _webp(image, PHOTO_THUMB_SIDE, PHOTO_QUALITY)
+    large_img = _resize(image, PHOTO_LARGE_SIDE)
+    width, height = large_img.size
+    large = _encode_webp(large_img, PHOTO_QUALITY)
+    thumb_img = _resize(large_img, PHOTO_THUMB_SIDE)
+    thumb = _encode_webp(thumb_img, PHOTO_QUALITY)
     return PreparedPhoto(thumb=thumb, large=large, width=width, height=height)
