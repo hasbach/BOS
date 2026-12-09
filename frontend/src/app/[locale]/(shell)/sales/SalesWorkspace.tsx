@@ -498,7 +498,14 @@ export function SalesWorkspace({ top }: { top?: ReactNode }) {
     }
   };
 
-  const confirmationText = activeOrder ? buildWhatsAppConfirmation(activeOrder, locale) : "";
+  const confirmationText = useMemo(
+    () => (activeOrder ? buildWhatsAppConfirmation(activeOrder, locale) : ""),
+    [activeOrder, locale],
+  );
+  const confirmationHref = useMemo(
+    () => (activeOrder ? whatsAppUrl(activeOrder.customer_phone, confirmationText) : ""),
+    [activeOrder, confirmationText],
+  );
 
   const handleCopyWhatsApp = async () => {
     if (!confirmationText) return;
@@ -915,7 +922,7 @@ export function SalesWorkspace({ top }: { top?: ReactNode }) {
                     {copied ? t("copied") : t("copyWhatsApp")}
                   </Button>
                   <a
-                    href={whatsAppUrl(activeOrder.customer_phone, confirmationText)}
+                    href={confirmationHref}
                     target="_blank"
                     rel="noreferrer"
                     className={styles.smallBtn}

@@ -52,17 +52,19 @@ export function formatWeekdayDate(iso: string, locale: string): string {
   return locale === "ar" ? text.replace(/،\s*/, " ") : text.replace(",", "");
 }
 
+// en-CA prints year-month-day with Latin digits.
+const DAY_KEY_FORMATTER = new Intl.DateTimeFormat("en-CA", {
+  timeZone: BEIRUT_TIME_ZONE,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
 /** The calendar day in Beirut as "2026-11-12", for grouping entries by day. */
 export function beirutDayKey(iso: string): string {
   const date = parse(iso);
   if (!date) return iso;
-  // en-CA prints year-month-day with Latin digits.
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: BEIRUT_TIME_ZONE,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(date);
+  return DAY_KEY_FORMATTER.format(date);
 }
 
 /** 0 for a time that falls on today in Beirut, 1 for yesterday, and so on. */

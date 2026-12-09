@@ -119,7 +119,7 @@ function Thumb({ photoId, name }: { photoId: string | null; name: string }) {
     return (
       <div className={styles.thumb}>
         {/* eslint-disable-next-line @next/next/no-img-element -- served by the API with the session cookie */}
-        <img className={styles.image} src={photoUrl(photoId, "thumb")} alt={name} loading="lazy" onError={() => setFailed(true)} />
+        <img className={styles.image} src={photoUrl(photoId, "thumb")} alt={name} loading="lazy" decoding="async" onError={() => setFailed(true)} />
       </div>
     );
   }

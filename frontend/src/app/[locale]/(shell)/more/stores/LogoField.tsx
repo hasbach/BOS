@@ -32,12 +32,22 @@ export interface LogoFieldProps {
   onCancel?: () => void;
 }
 
-/** A local preview of the chosen file, read in the background. */
+/** A local preview of the chosen file via a zero-copy object URL, revoked on change or unmount. */
 function usePreview(file: File | null | undefined): string | null {
   const [loaded, setLoaded] = useState<{ file: File; url: string } | null>(null);
   useEffect(() => {
     if (!file) return;
     let live = true;
+    if (typeof URL.createObjectURL === "function") {
+      const url = URL.createObjectURL(file);
+      queueMicrotask(() => {
+        if (live) setLoaded({ file, url });
+      });
+      return () => {
+        live = false;
+        URL.revokeObjectURL(url);
+      };
+    }
     const reader = new FileReader();
     reader.onload = () => {
       if (live && typeof reader.result === "string") setLoaded({ file, url: reader.result });
@@ -76,7 +86,7 @@ export function LogoField({ store, version = 0, chosen, uploading, error, remova
     thumb = (
       <div className={`${styles.thumb} ${styles.thumbLarge}`}>
         {/* eslint-disable-next-line @next/next/no-img-element -- a local preview of the chosen file */}
-        <img className={styles.image} src={preview} alt={t("preview")} />
+        <img className={styles.image} src={preview} alt={t("preview")} decoding="async" />
       </div>
     );
   } else if (store?.has_logo) {
