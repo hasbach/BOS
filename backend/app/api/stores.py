@@ -177,10 +177,10 @@ def put_logo(store_id: uuid.UUID) -> ResponseReturnValue:
     path = storage.save(actor.tenant_id, webp)
     on_rollback(lambda: storage.delete(path))
     with _store_outcomes():
-        old_path = stores.set_logo(db, actor, store_id, path, len(webp))
+        old_path, updated_store = stores.set_logo(db, actor, store_id, path, len(webp))
     if old_path is not None:
         on_commit(lambda: storage.delete(old_path))
-    return jsonify(stores.store(db, store_id))
+    return jsonify(updated_store)
 
 
 @bp.get("/stores/<uuid:store_id>/logo")

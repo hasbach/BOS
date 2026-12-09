@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from app.core import audit
 from app.core.numbers import normalise_number
 from app.errors import ApiError
-from app.services import catalog, skus
+from app.services import catalog, inventory, skus
 from app.services.catalog import MAX_VARIANTS, ascii_lower
 
 MAX_BYTES = 2 * 1024 * 1024
@@ -499,40 +499,202 @@ def get_batch(db: Session, batch_id: uuid.UUID) -> dict[str, Any] | None:
     return _batch_json(batch) if batch else None
 
 
-def _product_input(product: ImportProduct) -> catalog.ProductIn:
-    return catalog.ProductIn(
-        code=product.code,
-        name_en=product.name_en,
-        name_ar=product.name_ar,
-        description_en=product.description_en,
-        description_ar=product.description_ar,
-        store_ids=[uuid.UUID(s) for s in product.store_ids],
-        photo_ids=[],
-        options=[
-            catalog.OptionIn(
-                None,
-                name,
-                [
-                    catalog.ValueIn(None, label)
-                    for label in dict.fromkeys(v.option_values[i] for v in product.variants)
-                ],
-            )
-            for i, name in enumerate(product.options)
-        ],
-        variants=[
-            catalog.VariantIn(
-                None,
-                v.option_values,
-                v.sku,
-                Decimal(v.price),
-                v.currency,
-                v.low_stock_level,
-                None,
-                v.opening_quantity,
-            )
-            for v in product.variants
-        ],
+def _bulk_insert(
+    db: Session,
+    actor: catalog.Actor,
+    products: list[ImportProduct],
+    batch_id: uuid.UUID,
+) -> None:
+    """Bulk-insert all products, stores, options, values, inventory items, and variants."""
+    if not products:
+        return
+
+    prod_ids: list[uuid.UUID] = []
+    prod_codes: list[str] = []
+    prod_names_en: list[str | None] = []
+    prod_names_ar: list[str | None] = []
+    prod_descs_en: list[str | None] = []
+    prod_descs_ar: list[str | None] = []
+
+    ps_prod_ids: list[uuid.UUID] = []
+    ps_store_ids: list[uuid.UUID] = []
+
+    opt_ids: list[uuid.UUID] = []
+    opt_prod_ids: list[uuid.UUID] = []
+    opt_positions: list[int] = []
+    opt_names: list[str] = []
+
+    val_ids: list[uuid.UUID] = []
+    val_prod_ids: list[uuid.UUID] = []
+    val_opt_ids: list[uuid.UUID] = []
+    val_positions: list[int] = []
+    val_labels: list[str] = []
+
+    var_ids: list[uuid.UUID] = []
+    var_prod_ids: list[uuid.UUID] = []
+    var_skus: list[str] = []
+    var_o1s: list[uuid.UUID | None] = []
+    var_o2s: list[uuid.UUID | None] = []
+    var_prices: list[Decimal] = []
+    var_currencies: list[str] = []
+    var_low_stock: list[int | None] = []
+    var_positions: list[int] = []
+    opening_quantities: list[int] = []
+
+    for product in products:
+        product_id = uuid.uuid4()
+        prod_ids.append(product_id)
+        prod_codes.append(product.code)
+        prod_names_en.append(product.name_en)
+        prod_names_ar.append(product.name_ar)
+        prod_descs_en.append(product.description_en)
+        prod_descs_ar.append(product.description_ar)
+
+        for store_id in sorted({uuid.UUID(s) for s in product.store_ids}):
+            ps_prod_ids.append(product_id)
+            ps_store_ids.append(store_id)
+
+        by_label: list[dict[str, uuid.UUID]] = []
+        for opt_index, opt_name in enumerate(product.options):
+            option_id = uuid.uuid4()
+            opt_ids.append(option_id)
+            opt_prod_ids.append(product_id)
+            opt_positions.append(opt_index + 1)
+            opt_names.append(opt_name)
+
+            label_map: dict[str, uuid.UUID] = {}
+            labels = list(dict.fromkeys(v.option_values[opt_index] for v in product.variants))
+            for val_pos, label in enumerate(labels, start=1):
+                value_id = uuid.uuid4()
+                val_ids.append(value_id)
+                val_prod_ids.append(product_id)
+                val_opt_ids.append(option_id)
+                val_positions.append(val_pos)
+                val_labels.append(label)
+                label_map[ascii_lower(label)] = value_id
+            by_label.append(label_map)
+
+        for var_pos, variant in enumerate(product.variants):
+            var_ids.append(uuid.uuid4())
+            var_prod_ids.append(product_id)
+            var_skus.append(variant.sku)
+            o1 = by_label[0][ascii_lower(variant.option_values[0])] if len(by_label) >= 1 else None
+            o2 = by_label[1][ascii_lower(variant.option_values[1])] if len(by_label) >= 2 else None
+            var_o1s.append(o1)
+            var_o2s.append(o2)
+            var_prices.append(Decimal(variant.price))
+            var_currencies.append(variant.currency)
+            var_low_stock.append(variant.low_stock_level)
+            var_positions.append(var_pos)
+            opening_quantities.append(variant.opening_quantity)
+
+    db.execute(
+        text(
+            "INSERT INTO products (id, tenant_id, code, name_en, name_ar, description_en, "
+            "description_ar, created_by_user_id, import_batch_id) "
+            "SELECT u.id, :tenant_id, u.code, u.name_en, u.name_ar, u.description_en, "
+            "u.description_ar, :user_id, :batch "
+            "FROM unnest(CAST(:ids AS uuid[]), CAST(:codes AS text[]), "
+            "CAST(:names_en AS text[]), CAST(:names_ar AS text[]), "
+            "CAST(:descs_en AS text[]), CAST(:descs_ar AS text[])) "
+            "AS u(id, code, name_en, name_ar, description_en, description_ar)"
+        ),
+        {
+            "tenant_id": actor.tenant_id,
+            "user_id": actor.user_id,
+            "batch": batch_id,
+            "ids": prod_ids,
+            "codes": prod_codes,
+            "names_en": prod_names_en,
+            "names_ar": prod_names_ar,
+            "descs_en": prod_descs_en,
+            "descs_ar": prod_descs_ar,
+        },
     )
+    if ps_prod_ids:
+        db.execute(
+            text(
+                "INSERT INTO product_stores (tenant_id, product_id, store_id) "
+                "SELECT :tenant_id, u.product_id, u.store_id "
+                "FROM unnest(CAST(:product_ids AS uuid[]), CAST(:store_ids AS uuid[])) "
+                "AS u(product_id, store_id)"
+            ),
+            {"tenant_id": actor.tenant_id, "product_ids": ps_prod_ids, "store_ids": ps_store_ids},
+        )
+    if opt_ids:
+        db.execute(
+            text(
+                "INSERT INTO product_options (id, tenant_id, product_id, position, name) "
+                "SELECT u.id, :tenant_id, u.product_id, u.position, u.name "
+                "FROM unnest(CAST(:ids AS uuid[]), CAST(:product_ids AS uuid[]), "
+                "CAST(:positions AS smallint[]), CAST(:names AS text[])) "
+                "AS u(id, product_id, position, name)"
+            ),
+            {
+                "tenant_id": actor.tenant_id,
+                "ids": opt_ids,
+                "product_ids": opt_prod_ids,
+                "positions": opt_positions,
+                "names": opt_names,
+            },
+        )
+    if val_ids:
+        db.execute(
+            text(
+                "INSERT INTO option_values (id, tenant_id, product_id, option_id, position, label) "
+                "SELECT u.id, :tenant_id, u.product_id, u.option_id, u.position, u.label "
+                "FROM unnest(CAST(:ids AS uuid[]), CAST(:product_ids AS uuid[]), "
+                "CAST(:option_ids AS uuid[]), CAST(:positions AS smallint[]), "
+                "CAST(:labels AS text[])) AS u(id, product_id, option_id, position, label)"
+            ),
+            {
+                "tenant_id": actor.tenant_id,
+                "ids": val_ids,
+                "product_ids": val_prod_ids,
+                "option_ids": val_opt_ids,
+                "positions": val_positions,
+                "labels": val_labels,
+            },
+        )
+    if var_ids:
+        warehouse_id = inventory.default_warehouse_id(db)
+        item_ids = inventory.create_items_bulk(
+            db,
+            tenant_id=actor.tenant_id,
+            warehouse_id=warehouse_id,
+            opening_quantities=opening_quantities,
+            source="import",
+            actor_id=actor.user_id,
+            import_batch_id=batch_id,
+        )
+        db.execute(
+            text(
+                "INSERT INTO variants (id, tenant_id, product_id, inventory_item_id, sku, "
+                "option1_value_id, option2_value_id, price, currency, low_stock_level, "
+                "photo_id, position) "
+                "SELECT u.id, :tenant_id, u.product_id, u.item_id, u.sku, u.o1, u.o2, u.price, "
+                "u.currency, u.low_stock_level, NULL, u.position "
+                "FROM unnest(CAST(:ids AS uuid[]), CAST(:product_ids AS uuid[]), "
+                "CAST(:item_ids AS uuid[]), CAST(:skus AS text[]), CAST(:o1s AS uuid[]), "
+                "CAST(:o2s AS uuid[]), CAST(:prices AS numeric[]), CAST(:currencies AS text[]), "
+                "CAST(:low_stock_levels AS integer[]), CAST(:positions AS integer[])) "
+                "AS u(id, product_id, item_id, sku, o1, o2, price, currency, low_stock_level, "
+                "position)"
+            ),
+            {
+                "tenant_id": actor.tenant_id,
+                "ids": var_ids,
+                "product_ids": var_prod_ids,
+                "item_ids": item_ids,
+                "skus": var_skus,
+                "o1s": var_o1s,
+                "o2s": var_o2s,
+                "prices": var_prices,
+                "currencies": var_currencies,
+                "low_stock_levels": var_low_stock,
+                "positions": var_positions,
+            },
+        )
 
 
 def _conflicts(db: Session, products: list[ImportProduct]) -> list[RowError]:
@@ -602,8 +764,7 @@ def confirm(db: Session, actor: catalog.Actor, batch_id: uuid.UUID) -> dict[str,
         raise _import_conflict(errors)
     try:
         with db.begin_nested():
-            for product in products:
-                catalog.create_product(db, actor, _product_input(product), import_batch_id=batch_id)
+            _bulk_insert(db, actor, products, batch_id)
     except ApiError as exc:
         if exc.code not in ("product_code_in_use", "sku_in_use"):
             raise
