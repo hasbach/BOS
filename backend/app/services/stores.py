@@ -138,15 +138,16 @@ def create_store(db: Session, actor: Actor, name: str, whatsapp: str | None) -> 
     _lock_tenant(db, actor.tenant_id)
     _check_unique(db, None, name, whatsapp)
     store_id = uuid.uuid4()
-    db.execute(
+    created = db.execute(
         text(
             "INSERT INTO stores (id, tenant_id, name, whatsapp_e164) "
-            "VALUES (:id, :tenant_id, :name, :whatsapp)"
+            "VALUES (:id, :tenant_id, :name, :whatsapp) "
+            "RETURNING id, name, whatsapp_e164, logo_file_id, status"
         ),
         {"id": store_id, "tenant_id": actor.tenant_id, "name": name, "whatsapp": whatsapp},
-    )
+    ).one()
     _record(db, actor, "store.created", store_id, {"name": name, "whatsapp_number": whatsapp})
-    return store(db, store_id)
+    return store_json(created)
 
 
 @dataclass(frozen=True)
@@ -226,13 +227,14 @@ def update_store(
                 extra={"affected": affected},
             )
 
-    db.execute(
+    updated = db.execute(
         text(
             "UPDATE stores SET name = :name, whatsapp_e164 = :whatsapp, status = :status, "
-            "updated_at = now() WHERE id = :id"
+            "updated_at = now() WHERE id = :id "
+            "RETURNING id, name, whatsapp_e164, logo_file_id, status"
         ),
         {"name": name, "whatsapp": whatsapp, "status": status, "id": store_id},
-    )
+    ).one()
 
     before: dict[str, Any] = {}
     after: dict[str, Any] = {}
@@ -263,7 +265,7 @@ def update_store(
                 store_id,
                 {"before": current.status, "after": status},
             )
-    return store(db, store_id)
+    return store_json(updated)
 
 
 # ---- logos ------------------------------------------------------------------------------------
@@ -303,8 +305,8 @@ def _locked_logo(db: Session, store_id: uuid.UUID) -> Any:
 
 def set_logo(
     db: Session, actor: Actor, store_id: uuid.UUID, storage_path: str, size_bytes: int
-) -> str | None:
-    """Make an already stored file the store's logo; returns the replaced file's path."""
+) -> tuple[str | None, dict[str, Any]]:
+    """Make an already stored file the store's logo; returns ``(old_path, updated_store)``."""
     current = _locked_logo(db, store_id)
     file_id = uuid.uuid4()
     db.execute(
@@ -322,8 +324,8 @@ def set_logo(
             "user_id": actor.user_id,
         },
     )
-    _replace_logo(db, actor, store_id, current.logo_file_id, file_id)
-    return current.storage_path  # type: ignore[no-any-return]
+    updated = _replace_logo(db, actor, store_id, current.logo_file_id, file_id)
+    return current.storage_path, updated
 
 
 def remove_logo(db: Session, actor: Actor, store_id: uuid.UUID) -> str | None:
@@ -341,11 +343,14 @@ def _replace_logo(
     store_id: uuid.UUID,
     old: uuid.UUID | None,
     new: uuid.UUID | None,
-) -> None:
-    db.execute(
-        text("UPDATE stores SET logo_file_id = :new, updated_at = now() WHERE id = :id"),
+) -> dict[str, Any]:
+    updated = db.execute(
+        text(
+            "UPDATE stores SET logo_file_id = :new, updated_at = now() "
+            "WHERE id = :id RETURNING id, name, whatsapp_e164, logo_file_id, status"
+        ),
         {"new": new, "id": store_id},
-    )
+    ).one()
     if old is not None:
         db.execute(text("DELETE FROM files WHERE id = :id"), {"id": old})
     _record(
@@ -358,3 +363,4 @@ def _replace_logo(
             "after": {"logo_file_id": str(new) if new else None},
         },
     )
+    return store_json(updated)

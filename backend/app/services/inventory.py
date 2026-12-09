@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -120,6 +120,76 @@ def create_item(
             },
         )
     return item_id
+
+
+def create_items_bulk(
+    db: Session,
+    *,
+    tenant_id: uuid.UUID,
+    warehouse_id: uuid.UUID,
+    opening_quantities: Sequence[int],
+    source: MovementSource,
+    actor_id: uuid.UUID,
+    request_key: str | None = None,
+    import_batch_id: uuid.UUID | None = None,
+) -> list[uuid.UUID]:
+    """Bulk-create inventory items, their balances, and ``opening`` movements where qty > 0."""
+    if not opening_quantities:
+        return []
+    item_ids = [uuid.uuid4() for _ in opening_quantities]
+    db.execute(
+        text(
+            "INSERT INTO inventory_items (id, tenant_id) "
+            "SELECT u.id, :tenant_id FROM unnest(CAST(:ids AS uuid[])) AS u(id)"
+        ),
+        {"ids": item_ids, "tenant_id": tenant_id},
+    )
+    db.execute(
+        text(
+            "INSERT INTO stock_balances (tenant_id, warehouse_id, inventory_item_id, on_hand) "
+            "SELECT :tenant_id, :warehouse_id, u.item_id, u.on_hand "
+            "FROM unnest(CAST(:item_ids AS uuid[]), CAST(:quantities AS integer[])) "
+            "AS u(item_id, on_hand)"
+        ),
+        {
+            "tenant_id": tenant_id,
+            "warehouse_id": warehouse_id,
+            "item_ids": item_ids,
+            "quantities": list(opening_quantities),
+        },
+    )
+    mov_ids: list[uuid.UUID] = []
+    mov_items: list[uuid.UUID] = []
+    mov_quantities: list[int] = []
+    for item_id, qty in zip(item_ids, opening_quantities, strict=True):
+        if qty > 0:
+            mov_ids.append(uuid.uuid4())
+            mov_items.append(item_id)
+            mov_quantities.append(qty)
+    if mov_ids:
+        db.execute(
+            text(
+                "INSERT INTO stock_movements (id, tenant_id, warehouse_id, inventory_item_id, "
+                "quantity, reason, on_hand_after, import_batch_id, source, actor_type, actor_id, "
+                "request_key) "
+                "SELECT u.id, :tenant_id, :warehouse_id, u.item_id, u.quantity, 'opening', "
+                "u.quantity, :batch, :source, 'user', :actor_id, :request_key "
+                "FROM unnest(CAST(:ids AS uuid[]), CAST(:item_ids AS uuid[]), "
+                "CAST(:quantities AS integer[])) AS u(id, item_id, quantity)"
+            ),
+            {
+                "ids": mov_ids,
+                "tenant_id": tenant_id,
+                "warehouse_id": warehouse_id,
+                "item_ids": mov_items,
+                "quantities": mov_quantities,
+                "batch": import_batch_id,
+                "source": source,
+                "actor_id": actor_id,
+                "request_key": request_key,
+            },
+        )
+    return item_ids
 
 
 def delete_items(db: Session, item_ids: Iterable[uuid.UUID]) -> None:
@@ -331,7 +401,7 @@ def signed_quantity(data: AdjustmentIn, on_hand: int) -> int:
 UPDATE_ON_HAND = text(
     "UPDATE stock_balances SET on_hand = on_hand + :delta, version = version + 1, "
     "updated_at = now() WHERE warehouse_id = :warehouse AND inventory_item_id = :item "
-    "RETURNING on_hand"
+    "RETURNING on_hand, allocated, version"
 )
 
 INSERT_MOVEMENT = text(
@@ -342,6 +412,12 @@ INSERT_MOVEMENT = text(
 )
 
 
+@dataclass(frozen=True)
+class Adjusted:
+    movement_id: uuid.UUID
+    balance: dict[str, int]
+
+
 def adjust(
     db: Session,
     actor: StockActor,
@@ -349,15 +425,18 @@ def adjust(
     data: AdjustmentIn,
     *,
     request_key: str | None = None,
-) -> uuid.UUID:
-    """Record a person's stock change; returns the new movement's id.
+    balance: LockedBalance | None = None,
+) -> Adjusted:
+    """Record a person's stock change; returns the new movement's id and updated ``StockNumbers``.
 
-    Locks the balance, refuses a different ``balance_version`` (409 ``stock_changed``) and an
-    impossible result (409 ``not_enough_stock``, 400 ``quantity: too_large``), then updates
-    the balance (``version + 1``), writes one ``manual`` movement with its ``on_hand_after``
-    and records ``stock.adjusted``. Allowed on archived variants. Refused: nothing written.
+    Locks the balance (unless already locked and passed via ``balance``), refuses a different
+    ``balance_version`` (409 ``stock_changed``) and an impossible result (409
+    ``not_enough_stock``, 400 ``quantity: too_large``), then updates the balance
+    (``version + 1``), writes one ``manual`` movement with its ``on_hand_after`` and records
+    ``stock.adjusted``. Allowed on archived variants. Refused: nothing written.
     """
-    balance = lock_balance(db, variant.inventory_item_id)
+    if balance is None:
+        balance = lock_balance(db, variant.inventory_item_id)
     if balance.version != data.balance_version:
         raise _stock_conflict("stock_changed", "The stock changed since it was loaded", balance)
     quantity = signed_quantity(data, balance.on_hand)
@@ -368,14 +447,15 @@ def adjust(
         with db.begin_nested():
             # The balance first: a negative result then fails stock_balances_not_oversold
             # (not_enough_stock) before the movement's on_hand_after range is checked.
-            after = db.execute(
+            updated = db.execute(
                 UPDATE_ON_HAND,
                 {
                     "delta": quantity,
                     "warehouse": balance.warehouse_id,
                     "item": variant.inventory_item_id,
                 },
-            ).scalar_one()
+            ).one()
+            after = int(updated.on_hand)
             counted = data.counted_quantity if data.reason == "count_correction" else None
             db.execute(
                 INSERT_MOVEMENT,
@@ -419,7 +499,16 @@ def adjust(
         data=details,
         ip=actor.ip,
     )
-    return movement_id
+    updated_numbers = stock_numbers(
+        LockedBalance(
+            variant.inventory_item_id,
+            balance.warehouse_id,
+            after,
+            int(updated.allocated),
+            int(updated.version),
+        )
+    )
+    return Adjusted(movement_id, updated_numbers)
 
 
 # ---- stock history (FR-017) ---------------------------------------------------------------------
@@ -590,27 +679,51 @@ class IntegrityProblem:
 # Rule 1: every variant's item has exactly one balance in the default warehouse, and every
 # item is used by exactly one variant.
 _ITEMS = text(
-    "SELECT i.id, "
-    "  (SELECT count(*) FROM variants v WHERE v.inventory_item_id = i.id) AS variants, "
-    "  (SELECT count(*) FROM stock_balances b JOIN warehouses w ON w.id = b.warehouse_id "
-    "     AND w.is_default WHERE b.inventory_item_id = i.id) AS balances "
-    "FROM inventory_items i ORDER BY i.id"
+    "WITH variant_counts AS ("
+    "  SELECT inventory_item_id, count(*) AS cnt FROM variants GROUP BY inventory_item_id"
+    "), balance_counts AS ("
+    "  SELECT b.inventory_item_id, count(*) AS cnt FROM stock_balances b "
+    "  JOIN warehouses w ON w.id = b.warehouse_id AND w.is_default "
+    "  GROUP BY b.inventory_item_id"
+    ") "
+    "SELECT i.id, COALESCE(vc.cnt, 0) AS variants, COALESCE(bc.cnt, 0) AS balances "
+    "FROM inventory_items i "
+    "LEFT JOIN variant_counts vc ON vc.inventory_item_id = i.id "
+    "LEFT JOIN balance_counts bc ON bc.inventory_item_id = i.id "
+    "WHERE COALESCE(vc.cnt, 0) <> 1 OR COALESCE(bc.cnt, 0) <> 1 "
+    "ORDER BY i.id"
 )
 
-# Rules 2-5, per balance.
+# Rules 2-5, per balance (pre-aggregated; only violating rows returned).
 _BALANCES = text(
+    "WITH ledger_sums AS ("
+    "  SELECT warehouse_id, inventory_item_id, sum(quantity) AS ledger "
+    "  FROM stock_movements GROUP BY warehouse_id, inventory_item_id"
+    "), latest_movements AS ("
+    "  SELECT DISTINCT ON (warehouse_id, inventory_item_id) "
+    "    warehouse_id, inventory_item_id, on_hand_after AS latest_after "
+    "  FROM stock_movements ORDER BY warehouse_id, inventory_item_id, seq DESC"
+    "), active_allocations AS ("
+    "  SELECT l.warehouse_id, l.inventory_item_id, sum(l.quantity) AS active_lines "
+    "  FROM allocation_lines l "
+    "  JOIN allocations a ON a.id = l.allocation_id AND a.status = 'active' "
+    "  GROUP BY l.warehouse_id, l.inventory_item_id"
+    ") "
     "SELECT b.inventory_item_id, b.on_hand, b.allocated, "
-    "  (SELECT COALESCE(sum(m.quantity), 0) FROM stock_movements m "
-    "     WHERE m.inventory_item_id = b.inventory_item_id "
-    "       AND m.warehouse_id = b.warehouse_id) AS ledger, "
-    "  (SELECT m.on_hand_after FROM stock_movements m "
-    "     WHERE m.inventory_item_id = b.inventory_item_id AND m.warehouse_id = b.warehouse_id "
-    "     ORDER BY m.seq DESC LIMIT 1) AS latest_after, "
-    "  (SELECT COALESCE(sum(l.quantity), 0) FROM allocation_lines l "
-    "     JOIN allocations a ON a.id = l.allocation_id AND a.status = 'active' "
-    "     WHERE l.inventory_item_id = b.inventory_item_id "
-    "       AND l.warehouse_id = b.warehouse_id) AS active_lines "
-    "FROM stock_balances b ORDER BY b.inventory_item_id"
+    "  COALESCE(ls.ledger, 0) AS ledger, lm.latest_after, "
+    "  COALESCE(aa.active_lines, 0) AS active_lines "
+    "FROM stock_balances b "
+    "LEFT JOIN ledger_sums ls "
+    "  ON ls.warehouse_id = b.warehouse_id AND ls.inventory_item_id = b.inventory_item_id "
+    "LEFT JOIN latest_movements lm "
+    "  ON lm.warehouse_id = b.warehouse_id AND lm.inventory_item_id = b.inventory_item_id "
+    "LEFT JOIN active_allocations aa "
+    "  ON aa.warehouse_id = b.warehouse_id AND aa.inventory_item_id = b.inventory_item_id "
+    "WHERE b.on_hand <> COALESCE(ls.ledger, 0) "
+    "   OR (lm.latest_after IS NOT NULL AND b.on_hand <> lm.latest_after) "
+    "   OR b.allocated <> COALESCE(aa.active_lines, 0) "
+    "   OR b.on_hand - b.allocated < 0 "
+    "ORDER BY b.inventory_item_id"
 )
 
 _WAREHOUSES = text(

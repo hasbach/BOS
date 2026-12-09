@@ -51,13 +51,22 @@ def adjust_stock(variant_id: uuid.UUID) -> ResponseReturnValue:
     db = request_db()
     user = current_user()
     actor = inventory.StockActor(tenant_id=user.tenant_id, user_id=user.user_id, ip=client_ip())
-    inventory.lock_balance(db, variant.inventory_item_id)
+    locked_balance = inventory.lock_balance(db, variant.inventory_item_id)
 
     def create() -> tuple[uuid.UUID, ResponseReturnValue]:
-        movement_id = inventory.adjust(
-            db, actor, variant, data, request_key=request.headers.get(HEADER)
+        adjusted = inventory.adjust(
+            db,
+            actor,
+            variant,
+            data,
+            request_key=request.headers.get(HEADER),
+            balance=locked_balance,
         )
-        return movement_id, (_result(movement_id), 201)
+        movement, _ = inventory.read_movement(db, adjusted.movement_id)
+        return adjusted.movement_id, (
+            jsonify({"movement": movement, "balance": adjusted.balance}),
+            201,
+        )
 
     def replay(movement_id: uuid.UUID) -> ResponseReturnValue:
         return _result(movement_id), 201

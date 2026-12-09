@@ -321,6 +321,15 @@ def _variant_json(row: Any, labels: dict[uuid.UUID, str], default_level: int) ->
     }
 
 
+def assert_exists(db: Session, product_id: uuid.UUID) -> None:
+    """Raise ``NotFound`` if ``product_id`` does not exist in this business."""
+    found = db.execute(
+        text("SELECT 1 FROM products WHERE id = :id"), {"id": product_id}
+    ).scalar_one_or_none()
+    if found is None:
+        raise NotFound("product", product_id)
+
+
 def manager_view(db: Session, product_id: uuid.UUID) -> dict[str, Any]:
     return product_json(db, _product_row(db, product_id), None)
 
@@ -584,16 +593,19 @@ def _skus(
     if duplicates:
         raise _invalid(duplicates)
 
-    rows = db.execute(
-        text(
-            "SELECT v.id, v.sku, v.sku_key, p.id AS product_id, "
-            "COALESCE(p.name_en, p.name_ar) AS product_name "
-            "FROM variants v JOIN products p ON p.id = v.product_id "
-            "WHERE NOT (v.id = ANY(CAST(:freed AS uuid[])))"
-        ),
-        {"freed": list(freed)},
-    ).all()
-    taken = {row.sku_key: row for row in rows}
+    taken: dict[str, Any] = {}
+    if keys:
+        rows = db.execute(
+            text(
+                "SELECT v.id, v.sku, v.sku_key, p.id AS product_id, "
+                "COALESCE(p.name_en, p.name_ar) AS product_name "
+                "FROM variants v JOIN products p ON p.id = v.product_id "
+                "WHERE v.sku_key = ANY(:keys) "
+                "AND NOT (v.id = ANY(CAST(:freed AS uuid[])))"
+            ),
+            {"keys": list(keys), "freed": list(freed)},
+        ).all()
+        taken = {row.sku_key: row for row in rows}
     conflicts = [
         (index, taken[skus.key(sku)])
         for index, sku in enumerate(chosen)
@@ -614,21 +626,43 @@ def _skus(
             ],
         )
 
-    used = set(taken) | keys
-    final: list[str] = []
+    final: list[str] = [sku or "" for sku in chosen]
+    pending: list[tuple[int, list[tuple[str, int]]]] = []
     for index, sku in enumerate(chosen):
         if sku is None:
             combo = plan.combos[index]
-            parts = []
+            parts: list[tuple[str, int]] = []
             for position, value_id in enumerate(combo):
                 if value_id is None:
                     continue
                 option = plan.values[position]
                 spot = next(i for i, v in enumerate(option) if v.id == value_id)
                 parts.append((option[spot].label, spot + 1))
-            sku = skus.suggest(data.code, parts, used)
-            used.add(skus.key(sku))
-        final.append(sku)
+            pending.append((index, parts))
+
+    used = set(keys)
+    freed_list = list(freed)
+    while pending:
+        proposals = used.copy()
+        candidates: dict[str, tuple[int, list[tuple[str, int]]]] = {}
+        for index, parts in pending:
+            candidate = skus.suggest(data.code, parts, proposals)
+            final[index] = candidate
+            sku_key = skus.key(candidate)
+            proposals.add(sku_key)
+            candidates[sku_key] = (index, parts)
+        occupied = set(
+            db.execute(
+                text(
+                    "SELECT v.sku_key FROM variants v "
+                    "WHERE v.sku_key = ANY(:candidates) "
+                    "AND NOT (v.id = ANY(CAST(:freed AS uuid[])))"
+                ),
+                {"candidates": list(candidates), "freed": freed_list},
+            ).scalars()
+        )
+        used = proposals
+        pending = [entry for key, entry in candidates.items() if key in occupied]
     return final
 
 
@@ -686,9 +720,11 @@ def create_product(
     *,
     request_key: str | None = None,
     import_batch_id: uuid.UUID | None = None,
+    business_locked: bool = False,
 ) -> Saved:
     """Create a product with its options, variants, items, balances and opening stock."""
-    lock_business(db, actor.tenant_id)
+    if not business_locked:
+        lock_business(db, actor.tenant_id)
     existing = _Existing()
     _check_references(db, data, None, existing)
     _check_code(db, data.code, None)
@@ -748,14 +784,18 @@ def _fields(data: ProductIn) -> dict[str, Any]:
     }
 
 
-def _locked_for_change(db: Session, product_id: uuid.UUID, version: int) -> Any:
-    row = _product_row(db, product_id, lock=True)
+def _check_version(db: Session, row: Any, version: int) -> None:
     if row.version != version:
         raise _conflict(
             "product_changed",
             "The product changed since it was opened",
             current=product_json(db, row, None),
         )
+
+
+def _locked_for_change(db: Session, product_id: uuid.UUID, version: int) -> Any:
+    row = _product_row(db, product_id, lock=True)
+    _check_version(db, row, version)
     return row
 
 
@@ -781,7 +821,17 @@ def update_product(
         ),
         {"id": product_id, **_fields(data)},
     )
-    before_options = _options_summary(db, product_id)
+    before_options = [
+        {
+            "name": o.name,
+            "values": [
+                v.label
+                for v in existing.values.values()
+                if v.option_id == o.id and v.status == "active"
+            ],
+        }
+        for o in existing.options
+    ]
     paths, variant_changes = _write(db, actor, product_id, data, existing, plan, request_key=None)
 
     before: dict[str, Any] = {}
@@ -799,7 +849,11 @@ def update_product(
         before["store_ids"], after["store_ids"] = stores_before, stores_after
     if existing.photo_count != len(data.photo_ids):
         before["photos"], after["photos"] = existing.photo_count, len(data.photo_ids)
-    if before_options != _options_summary(db, product_id):
+    after_options = [
+        {"name": option.name, "values": [v.label for v in option_values]}
+        for option, option_values in zip(data.options, plan.values, strict=True)
+    ]
+    if before_options != after_options:
         changed_fields.append("options")
     _record(
         db,
@@ -809,19 +863,6 @@ def update_product(
         {"before": before, "after": after, "changed_fields": changed_fields, **variant_changes},
     )
     return Saved(product_id, paths)
-
-
-def _options_summary(db: Session, product_id: uuid.UUID) -> list[dict[str, Any]]:
-    options = db.execute(
-        text(
-            "SELECT o.id, o.name, COALESCE(array_agg(v.label ORDER BY v.position) FILTER "
-            "(WHERE v.status = 'active'), '{}') AS labels FROM product_options o "
-            "LEFT JOIN option_values v ON v.option_id = o.id WHERE o.product_id = :p "
-            "GROUP BY o.id, o.name, o.position ORDER BY o.position"
-        ),
-        {"p": product_id},
-    ).all()
-    return [{"name": o.name, "values": list(o.labels)} for o in options]
 
 
 def _write(
@@ -838,17 +879,23 @@ def _write(
     """Write a checked plan; returns removed photo paths and the variant changes for history."""
     # Store listings.
     wanted_stores = set(data.store_ids)
-    for store_id in existing.store_ids - wanted_stores:
-        db.execute(
-            text("DELETE FROM product_stores WHERE product_id = :p AND store_id = :s"),
-            {"p": product_id, "s": store_id},
-        )
-    for store_id in sorted(wanted_stores - existing.store_ids):
+    removed_stores = list(existing.store_ids - wanted_stores)
+    if removed_stores:
         db.execute(
             text(
-                "INSERT INTO product_stores (tenant_id, product_id, store_id) VALUES (:t, :p, :s)"
+                "DELETE FROM product_stores WHERE product_id = :p "
+                "AND store_id = ANY(CAST(:stores AS uuid[]))"
             ),
-            {"t": actor.tenant_id, "p": product_id, "s": store_id},
+            {"p": product_id, "stores": removed_stores},
+        )
+    added_stores = sorted(wanted_stores - existing.store_ids)
+    if added_stores:
+        db.execute(
+            text(
+                "INSERT INTO product_stores (tenant_id, product_id, store_id) "
+                "SELECT :t, :p, u.store_id FROM unnest(CAST(:stores AS uuid[])) AS u(store_id)"
+            ),
+            {"t": actor.tenant_id, "p": product_id, "stores": added_stores},
         )
 
     paths = photos.attach(db, product_id, data.photo_ids)
@@ -861,14 +908,28 @@ def _write(
 
     # Options and values.
     requested_options = {o.id for o in data.options if o.id is not None}
-    for option in existing.options:
-        if option.id not in requested_options:
-            db.execute(text("DELETE FROM option_values WHERE option_id = :o"), {"o": option.id})
-            db.execute(text("DELETE FROM product_options WHERE id = :o"), {"o": option.id})
-    db.execute(
-        text("UPDATE option_values SET status = 'archived' WHERE product_id = :p"),
-        {"p": product_id},
-    )
+    removed_options = [o.id for o in existing.options if o.id not in requested_options]
+    if removed_options:
+        db.execute(
+            text("DELETE FROM option_values WHERE option_id = ANY(CAST(:ids AS uuid[]))"),
+            {"ids": removed_options},
+        )
+        db.execute(
+            text("DELETE FROM product_options WHERE id = ANY(CAST(:ids AS uuid[]))"),
+            {"ids": removed_options},
+        )
+    if existing.values:
+        db.execute(
+            text("UPDATE option_values SET status = 'archived' WHERE product_id = :p"),
+            {"p": product_id},
+        )
+    upd_val_ids: list[uuid.UUID] = []
+    upd_val_labels: list[str] = []
+    upd_val_positions: list[int] = []
+    ins_val_ids: list[uuid.UUID] = []
+    ins_val_option_ids: list[uuid.UUID] = []
+    ins_val_positions: list[int] = []
+    ins_val_labels: list[str] = []
     for position, option in enumerate(data.options, start=1):
         option_id = option.id or uuid.uuid4()
         if option.id is None:
@@ -892,37 +953,54 @@ def _write(
             )
         for value_position, value in enumerate(plan.values[position - 1], start=1):
             if value.existing:
-                db.execute(
-                    text(
-                        "UPDATE option_values SET label = :label, position = :position, "
-                        "status = 'active' WHERE id = :id"
-                    ),
-                    {"id": value.id, "label": value.label, "position": value_position},
-                )
+                upd_val_ids.append(value.id)
+                upd_val_labels.append(value.label)
+                upd_val_positions.append(value_position)
             else:
-                db.execute(
-                    text(
-                        "INSERT INTO option_values (id, tenant_id, product_id, option_id, "
-                        "position, label) VALUES (:id, :t, :p, :o, :position, :label)"
-                    ),
-                    {
-                        "id": value.id,
-                        "t": actor.tenant_id,
-                        "p": product_id,
-                        "o": option_id,
-                        "position": value_position,
-                        "label": value.label,
-                    },
-                )
+                ins_val_ids.append(value.id)
+                ins_val_option_ids.append(option_id)
+                ins_val_positions.append(value_position)
+                ins_val_labels.append(value.label)
+    if upd_val_ids:
+        db.execute(
+            text(
+                "UPDATE option_values ov "
+                "SET label = u.label, position = u.position, status = 'active' "
+                "FROM unnest(CAST(:ids AS uuid[]), CAST(:labels AS text[]), "
+                "CAST(:positions AS smallint[])) AS u(id, label, position) "
+                "WHERE ov.id = u.id"
+            ),
+            {"ids": upd_val_ids, "labels": upd_val_labels, "positions": upd_val_positions},
+        )
+    if ins_val_ids:
+        db.execute(
+            text(
+                "INSERT INTO option_values (id, tenant_id, product_id, option_id, "
+                "position, label) "
+                "SELECT u.id, :t, :p, u.option_id, u.position, u.label "
+                "FROM unnest(CAST(:ids AS uuid[]), CAST(:option_ids AS uuid[]), "
+                "CAST(:positions AS smallint[]), CAST(:labels AS text[])) "
+                "AS u(id, option_id, position, label)"
+            ),
+            {
+                "t": actor.tenant_id,
+                "p": product_id,
+                "ids": ins_val_ids,
+                "option_ids": ins_val_option_ids,
+                "positions": ins_val_positions,
+                "labels": ins_val_labels,
+            },
+        )
     # Removed values: deleted unless a remaining (archived) variant still uses them.
-    db.execute(
-        text(
-            "DELETE FROM option_values ov WHERE ov.product_id = :p AND ov.status = 'archived' "
-            "AND NOT EXISTS (SELECT 1 FROM variants v WHERE v.product_id = :p "
-            "AND ov.id IN (v.option1_value_id, v.option2_value_id))"
-        ),
-        {"p": product_id},
-    )
+    if existing.values:
+        db.execute(
+            text(
+                "DELETE FROM option_values ov WHERE ov.product_id = :p AND ov.status = 'archived' "
+                "AND NOT EXISTS (SELECT 1 FROM variants v WHERE v.product_id = :p "
+                "AND ov.id IN (v.option1_value_id, v.option2_value_id))"
+            ),
+            {"p": product_id},
+        )
 
     # Variants: archive first (frees combinations), then park changed SKUs, then the rest.
     if plan.archive:
@@ -947,85 +1025,117 @@ def _write(
             {"ids": changed_sku},
         )
 
-    warehouse_id = inventory.default_warehouse_id(db)
-    added: list[str] = []
-    changed: list[dict[str, Any]] = []
+    new_variants: list[tuple[int, VariantIn, tuple[uuid.UUID | None, uuid.UUID | None], str]] = []
+    existing_variants: list[tuple[int, VariantIn, str]] = []
     for position, (item, combo, sku) in enumerate(
         zip(data.variants, plan.combos, plan.skus, strict=True)
     ):
-        values = {
-            "sku": sku,
-            "price": item.price,
-            "currency": item.currency,
-            "low_stock_level": item.low_stock_level,
-            "photo_id": item.photo_id,
-            "position": position,
-        }
         if item.id is None:
-            item_id = inventory.create_item(
-                db,
-                tenant_id=actor.tenant_id,
-                warehouse_id=warehouse_id,
-                opening_quantity=item.opening_quantity,
-                source="import" if import_batch_id is not None else "product_form",
-                actor_id=actor.user_id,
-                import_batch_id=import_batch_id,
-                request_key=request_key,
-            )
-            db.execute(
-                text(
-                    "INSERT INTO variants (id, tenant_id, product_id, inventory_item_id, sku, "
-                    "option1_value_id, option2_value_id, price, currency, low_stock_level, "
-                    "photo_id, position) VALUES (:id, :t, :p, :item, :sku, :o1, :o2, :price, "
-                    ":currency, :low_stock_level, :photo_id, :position)"
-                ),
-                {
-                    "id": uuid.uuid4(),
-                    "t": actor.tenant_id,
-                    "p": product_id,
-                    "item": item_id,
-                    "o1": combo[0],
-                    "o2": combo[1],
-                    **values,
-                },
-            )
-            added.append(sku)
-            continue
-        current = existing.variants[item.id]
-        restoring = item.id in plan.restore
+            new_variants.append((position, item, combo, sku))
+        else:
+            existing_variants.append((position, item, sku))
+
+    added: list[str] = []
+    if new_variants:
+        warehouse_id = inventory.default_warehouse_id(db)
+        item_ids = inventory.create_items_bulk(
+            db,
+            tenant_id=actor.tenant_id,
+            warehouse_id=warehouse_id,
+            opening_quantities=[item.opening_quantity for _, item, _, _ in new_variants],
+            source="import" if import_batch_id is not None else "product_form",
+            actor_id=actor.user_id,
+            import_batch_id=import_batch_id,
+            request_key=request_key,
+        )
         db.execute(
             text(
-                "UPDATE variants SET sku = :sku, price = :price, currency = :currency, "
-                "low_stock_level = :low_stock_level, photo_id = :photo_id, position = :position, "
-                "status = CASE WHEN :restore THEN 'active' ELSE status END, "
-                "archived_at = CASE WHEN :restore THEN NULL ELSE archived_at END, "
-                "updated_at = now() WHERE id = :id"
+                "INSERT INTO variants (id, tenant_id, product_id, inventory_item_id, sku, "
+                "option1_value_id, option2_value_id, price, currency, low_stock_level, "
+                "photo_id, position) "
+                "SELECT u.id, :t, :p, u.item_id, u.sku, u.o1, u.o2, u.price, u.currency, "
+                "u.low_stock_level, u.photo_id, u.position "
+                "FROM unnest(CAST(:ids AS uuid[]), CAST(:item_ids AS uuid[]), "
+                "CAST(:skus AS text[]), CAST(:o1s AS uuid[]), CAST(:o2s AS uuid[]), "
+                "CAST(:prices AS numeric[]), CAST(:currencies AS text[]), "
+                "CAST(:low_stock_levels AS integer[]), CAST(:photo_ids AS uuid[]), "
+                "CAST(:positions AS integer[])) "
+                "AS u(id, item_id, sku, o1, o2, price, currency, low_stock_level, photo_id, "
+                "position)"
             ),
-            {"id": item.id, "restore": restoring, **values},
+            {
+                "t": actor.tenant_id,
+                "p": product_id,
+                "ids": [uuid.uuid4() for _ in new_variants],
+                "item_ids": item_ids,
+                "skus": [sku for _, _, _, sku in new_variants],
+                "o1s": [combo[0] for _, _, combo, _ in new_variants],
+                "o2s": [combo[1] for _, _, combo, _ in new_variants],
+                "prices": [item.price for _, item, _, _ in new_variants],
+                "currencies": [item.currency for _, item, _, _ in new_variants],
+                "low_stock_levels": [item.low_stock_level for _, item, _, _ in new_variants],
+                "photo_ids": [item.photo_id for _, item, _, _ in new_variants],
+                "positions": [position for position, _, _, _ in new_variants],
+            },
         )
-        old = {
-            "sku": current.sku,
-            "price": money(current.price),
-            "currency": current.currency,
-            "low_stock_level": current.low_stock_level,
-            "photo": str(current.photo_id) if current.photo_id else None,
-        }
-        new = {
-            "sku": sku,
-            "price": money(item.price),
-            "currency": item.currency,
-            "low_stock_level": item.low_stock_level,
-            "photo": str(item.photo_id) if item.photo_id else None,
-        }
-        diff = [name for name in old if old[name] != new[name]]
-        if diff:
-            changed.append(
-                {
-                    "sku": sku,
-                    "before": {name: old[name] for name in diff},
-                    "after": {name: new[name] for name in diff},
-                }
-            )
+        added = [sku for _, _, _, sku in new_variants]
+
+    changed: list[dict[str, Any]] = []
+    if existing_variants:
+        restore_set = set(plan.restore)
+        db.execute(
+            text(
+                "UPDATE variants v "
+                "SET sku = u.sku, price = u.price, currency = u.currency, "
+                "low_stock_level = u.low_stock_level, photo_id = u.photo_id, "
+                "position = u.position, "
+                "status = CASE WHEN u.restore THEN 'active' ELSE v.status END, "
+                "archived_at = CASE WHEN u.restore THEN NULL ELSE v.archived_at END, "
+                "updated_at = now() "
+                "FROM unnest(CAST(:ids AS uuid[]), CAST(:skus AS text[]), "
+                "CAST(:prices AS numeric[]), CAST(:currencies AS text[]), "
+                "CAST(:low_stock_levels AS integer[]), CAST(:photo_ids AS uuid[]), "
+                "CAST(:positions AS integer[]), CAST(:restores AS boolean[])) "
+                "AS u(id, sku, price, currency, low_stock_level, photo_id, position, restore) "
+                "WHERE v.id = u.id"
+            ),
+            {
+                "ids": [item.id for _, item, _ in existing_variants],
+                "skus": [sku for _, _, sku in existing_variants],
+                "prices": [item.price for _, item, _ in existing_variants],
+                "currencies": [item.currency for _, item, _ in existing_variants],
+                "low_stock_levels": [item.low_stock_level for _, item, _ in existing_variants],
+                "photo_ids": [item.photo_id for _, item, _ in existing_variants],
+                "positions": [position for position, _, _ in existing_variants],
+                "restores": [item.id in restore_set for _, item, _ in existing_variants],
+            },
+        )
+        for _, item, sku in existing_variants:
+            assert item.id is not None
+            current = existing.variants[item.id]
+            old = {
+                "sku": current.sku,
+                "price": money(current.price),
+                "currency": current.currency,
+                "low_stock_level": current.low_stock_level,
+                "photo": str(current.photo_id) if current.photo_id else None,
+            }
+            new = {
+                "sku": sku,
+                "price": money(item.price),
+                "currency": item.currency,
+                "low_stock_level": item.low_stock_level,
+                "photo": str(item.photo_id) if item.photo_id else None,
+            }
+            diff = [name for name in old if old[name] != new[name]]
+            if diff:
+                changed.append(
+                    {
+                        "sku": sku,
+                        "before": {name: old[name] for name in diff},
+                        "after": {name: new[name] for name in diff},
+                    }
+                )
 
     final_sku = {item.id: sku for item, sku in zip(data.variants, plan.skus, strict=True)}
     return paths, {
@@ -1051,7 +1161,7 @@ def set_status(
     row = _product_row(db, product_id, lock=True)
     if row.status == status:
         return
-    _locked_for_change(db, product_id, version)
+    _check_version(db, row, version)
     if status == "archived":
         items = db.execute(
             text("SELECT inventory_item_id FROM variants WHERE product_id = :p"),

@@ -137,13 +137,20 @@ def attach(db: Session, product_id: uuid.UUID, photo_ids: Sequence[uuid.UUID]) -
     )
     removed = [photo for photo in current if photo not in set(photo_ids)]
     paths = _delete(db, removed)
-    for position, photo_id in enumerate(photo_ids):
+    if photo_ids:
         db.execute(
             text(
-                "UPDATE product_photos SET product_id = :p, position = :position, "
-                "staged_expires_at = NULL WHERE id = :id"
+                "UPDATE product_photos pp "
+                "SET product_id = :p, position = u.position, staged_expires_at = NULL "
+                "FROM unnest(CAST(:ids AS uuid[]), CAST(:positions AS smallint[])) "
+                "AS u(id, position) "
+                "WHERE pp.id = u.id"
             ),
-            {"p": product_id, "position": position, "id": photo_id},
+            {
+                "p": product_id,
+                "ids": list(photo_ids),
+                "positions": list(range(len(photo_ids))),
+            },
         )
     return paths
 

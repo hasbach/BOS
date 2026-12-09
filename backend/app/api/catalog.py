@@ -200,7 +200,9 @@ def create_product() -> ResponseReturnValue:
     catalog.lock_business(db, actor.tenant_id)
 
     def create() -> tuple[uuid.UUID, ResponseReturnValue]:
-        saved = catalog.create_product(db, actor, data, request_key=request.headers.get(HEADER))
+        saved = catalog.create_product(
+            db, actor, data, request_key=request.headers.get(HEADER), business_locked=True
+        )
         return saved.product_id, (jsonify(catalog.manager_view(db, saved.product_id)), 201)
 
     def replay(product_id: uuid.UUID) -> ResponseReturnValue:
@@ -216,7 +218,7 @@ def create_product() -> ResponseReturnValue:
 def _existing(product_id: uuid.UUID) -> None:
     """Found in this business first, so a bad body cannot tell a made-up id from a foreign one."""
     with _outcomes():
-        catalog.manager_view(request_db(), product_id)
+        catalog.assert_exists(request_db(), product_id)
 
 
 def _delete_files_after_commit(paths: list[str]) -> None:

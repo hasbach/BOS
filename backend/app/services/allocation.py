@@ -49,7 +49,7 @@ from sqlalchemy.orm import Session
 from app.core import audit
 from app.services import inventory
 from app.services.common import NotFound
-from app.services.inventory import LockedBalance, StockActor
+from app.services.inventory import StockActor
 
 MAX_LINES = 100
 MAX_KEY_LENGTH = 200
@@ -227,45 +227,59 @@ def _reserve(
                 for line in short
             ],
         )
-    for line in wanted:
-        balance = locked[line.inventory_item_id]
-        _change_balance(db, balance, allocated=line.quantity)
-        db.execute(
-            text(
-                "INSERT INTO allocation_lines (id, tenant_id, allocation_id, warehouse_id, "
-                "inventory_item_id, quantity) VALUES (:id, :tenant_id, :allocation_id, "
-                ":warehouse, :item, :quantity)"
-            ),
-            {
-                "id": uuid.uuid4(),
-                "tenant_id": actor.tenant_id,
-                "allocation_id": allocation_id,
-                "warehouse": balance.warehouse_id,
-                "item": line.inventory_item_id,
-                "quantity": line.quantity,
-            },
-        )
+    warehouses = [locked[line.inventory_item_id].warehouse_id for line in wanted]
+    quantities = [line.quantity for line in wanted]
+    _change_balances_bulk(db, warehouses, item_ids, quantities, [0] * len(wanted))
+    db.execute(
+        text(
+            "INSERT INTO allocation_lines (id, tenant_id, allocation_id, warehouse_id, "
+            "inventory_item_id, quantity) "
+            "SELECT u.id, :tenant_id, :allocation_id, u.warehouse_id, u.item_id, u.quantity "
+            "FROM unnest(CAST(:ids AS uuid[]), CAST(:warehouses AS uuid[]), "
+            "CAST(:items AS uuid[]), CAST(:quantities AS integer[])) "
+            "AS u(id, warehouse_id, item_id, quantity)"
+        ),
+        {
+            "ids": [uuid.uuid4() for _ in wanted],
+            "tenant_id": actor.tenant_id,
+            "allocation_id": allocation_id,
+            "warehouses": warehouses,
+            "items": item_ids,
+            "quantities": quantities,
+        },
+    )
     _record(db, actor, "stock.allocated", allocation_id, wanted, items)
 
 
-def _change_balance(
-    db: Session, balance: LockedBalance, *, allocated: int = 0, on_hand: int = 0
-) -> int:
-    """Change a locked balance by these amounts, ``version + 1``; returns the new on hand."""
-    new_on_hand: int = db.execute(
+def _change_balances_bulk(
+    db: Session,
+    warehouse_ids: Sequence[uuid.UUID],
+    item_ids: Sequence[uuid.UUID],
+    allocated_deltas: Sequence[int],
+    on_hand_deltas: Sequence[int],
+) -> dict[uuid.UUID, int]:
+    """Update locked balances in one statement; returns ``{inventory_item_id: new_on_hand}``."""
+    rows = db.execute(
         text(
-            "UPDATE stock_balances SET allocated = allocated + :allocated, "
-            "on_hand = on_hand + :on_hand, version = version + 1, updated_at = now() "
-            "WHERE warehouse_id = :warehouse AND inventory_item_id = :item RETURNING on_hand"
+            "UPDATE stock_balances b SET "
+            "allocated = b.allocated + u.allocated_delta, "
+            "on_hand = b.on_hand + u.on_hand_delta, "
+            "version = b.version + 1, "
+            "updated_at = now() "
+            "FROM unnest(CAST(:warehouses AS uuid[]), CAST(:items AS uuid[]), "
+            "CAST(:allocated AS integer[]), CAST(:on_hand AS integer[])) "
+            "AS u(warehouse_id, inventory_item_id, allocated_delta, on_hand_delta) "
+            "WHERE b.warehouse_id = u.warehouse_id AND b.inventory_item_id = u.inventory_item_id "
+            "RETURNING b.inventory_item_id, b.on_hand"
         ),
         {
-            "allocated": allocated,
-            "on_hand": on_hand,
-            "warehouse": balance.warehouse_id,
-            "item": balance.inventory_item_id,
+            "warehouses": list(warehouse_ids),
+            "items": list(item_ids),
+            "allocated": list(allocated_deltas),
+            "on_hand": list(on_hand_deltas),
         },
-    ).scalar_one()
-    return new_on_hand
+    ).all()
+    return {row.inventory_item_id: int(row.on_hand) for row in rows}
 
 
 def _record(
@@ -336,30 +350,37 @@ def _close(
         raise AllocationRefused("allocation_closed")
     item_ids = [line.inventory_item_id for line in current.lines]
     locked = inventory.lock_balances(db, item_ids)
-    for line in current.lines:
-        balance = locked[line.inventory_item_id]
-        if to == "released":
-            _change_balance(db, balance, allocated=-line.quantity)
-            continue
-        on_hand_after = _change_balance(
-            db, balance, allocated=-line.quantity, on_hand=-line.quantity
+    warehouses = [locked[line.inventory_item_id].warehouse_id for line in current.lines]
+    neg_quantities = [-line.quantity for line in current.lines]
+    if to == "released":
+        _change_balances_bulk(db, warehouses, item_ids, neg_quantities, [0] * len(current.lines))
+    else:
+        new_on_hand = _change_balances_bulk(
+            db, warehouses, item_ids, neg_quantities, neg_quantities
         )
         db.execute(
-            inventory.INSERT_MOVEMENT,
+            text(
+                "INSERT INTO stock_movements (id, tenant_id, warehouse_id, inventory_item_id, "
+                "quantity, reason, counted_quantity, on_hand_after, allocation_id, source, "
+                "actor_type, actor_id, note, request_key) "
+                "SELECT u.id, :tenant_id, u.warehouse_id, u.item_id, u.quantity, "
+                "'allocation_consumed', NULL, u.after, :allocation_id, 'allocation', "
+                ":actor_type, :actor_id, NULL, :request_key "
+                "FROM unnest(CAST(:ids AS uuid[]), CAST(:warehouses AS uuid[]), "
+                "CAST(:items AS uuid[]), CAST(:quantities AS integer[]), "
+                "CAST(:afters AS integer[])) "
+                "AS u(id, warehouse_id, item_id, quantity, after)"
+            ),
             {
-                "id": uuid.uuid4(),
+                "ids": [uuid.uuid4() for _ in current.lines],
                 "tenant_id": actor.tenant_id,
-                "warehouse": balance.warehouse_id,
-                "item": line.inventory_item_id,
-                "quantity": -line.quantity,
-                "reason": "allocation_consumed",
-                "counted": None,
-                "after": on_hand_after,
+                "warehouses": warehouses,
+                "items": item_ids,
+                "quantities": neg_quantities,
+                "afters": [new_on_hand[item_id] for item_id in item_ids],
                 "allocation_id": allocation_id,
-                "source": "allocation",
                 "actor_type": actor.actor_type,
                 "actor_id": actor.user_id,
-                "note": None,
                 "request_key": current.request_key,
             },
         )
