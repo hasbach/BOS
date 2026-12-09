@@ -218,7 +218,7 @@ function Tile({ photo, index, disabled, onOpen, onRetry, onRemove }: { photo: Ph
   let content;
   if (photo.status === "done" && photo.id) {
     // eslint-disable-next-line @next/next/no-img-element -- served by the API with the session cookie
-    content = <img className={styles.image} src={photoUrl(photo.id, "thumb")} alt="" />;
+    content = <img className={styles.image} src={photoUrl(photo.id, "thumb")} alt="" loading="lazy" decoding="async" />;
   } else if (photo.status === "failed") content = <WifiOffIcon width={20} height={20} />;
   else if (photo.status === "refused") content = <BanIcon width={20} height={20} />;
   else content = <ImageIcon width={20} height={20} />;

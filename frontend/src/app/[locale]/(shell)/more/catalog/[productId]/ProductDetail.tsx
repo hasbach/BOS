@@ -577,7 +577,7 @@ function Gallery({ product }: { product: Product }) {
         {product.photos.map((photo, n) => (
           <div key={photo.id} className={styles.slide}>
             {/* eslint-disable-next-line @next/next/no-img-element -- served by the API with the session cookie */}
-            <img src={photoUrl(photo.id, "large")} alt={c("detail.photoOf", { n: n + 1, count })} loading={n === 0 ? "eager" : "lazy"} />
+            <img src={photoUrl(photo.id, "large")} alt={c("detail.photoOf", { n: n + 1, count })} loading={n === 0 ? "eager" : "lazy"} decoding="async" />
           </div>
         ))}
       </div>

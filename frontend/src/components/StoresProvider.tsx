@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useContext } from "react";
+import { createContext, useContext, useMemo } from "react";
 import type { ReactNode } from "react";
 
 import { useMe } from "@/lib/session";
@@ -34,10 +34,12 @@ export function useMeStores(): Store[] {
 export function useStoreChoices(): Store[] {
   const loaded = useContext(StoresContext);
   const me = useMe();
-  if (!loaded) return me.stores;
-  // Someone who does not see every store got GET /stores once: drop any store /me no longer lists.
-  // Owners and managers (all_stores) keep the full list, which includes deactivated stores.
-  if (me.all_stores) return loaded;
-  const current = new Set(me.stores.map((store) => store.id));
-  return loaded.filter((store) => current.has(store.id));
+  return useMemo(() => {
+    if (!loaded) return me.stores;
+    // Someone who does not see every store got GET /stores once: drop any store /me no longer lists.
+    // Owners and managers (all_stores) keep the full list, which includes deactivated stores.
+    if (me.all_stores) return loaded;
+    const current = new Set(me.stores.map((store) => store.id));
+    return loaded.filter((store) => current.has(store.id));
+  }, [loaded, me.all_stores, me.stores]);
 }

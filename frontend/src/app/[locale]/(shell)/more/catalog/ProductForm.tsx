@@ -1,7 +1,7 @@
 "use client";
 
 import { useLocale, useTranslations } from "next-intl";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import type { FormEvent, KeyboardEvent, ReactNode } from "react";
 
 import { AppBar } from "@/components/AppBar";
@@ -42,7 +42,6 @@ import { CatalogStatus, NotAllowedToEdit, ProductNotFound, useBusinessSettings, 
 import {
   MAX_OPTIONS,
   MAX_VALUES,
-  activeRows,
   buildRequest,
   comboLabel,
   combos,
@@ -189,17 +188,24 @@ function Form({ product, initial, onEdit, onDetailsOpenChange }: { product?: Pro
   const [idempotencyKey] = useState(newIdempotencyKey);
   const stores = useStoreChoices();
 
+  const grid = useMemo(() => combos(form.options), [form.options]);
+  const rows = useMemo(
+    () => grid.filter((combo) => !combo.removing && (form.variants[combo.key]?.status ?? "active") === "active"),
+    [grid, form.variants],
+  );
+  const waiting = useMemo(() => waitingPhotos(photos), [photos]);
+  const refusedPhoto = useMemo(() => photos.some((photo) => photo.status === "refused"), [photos]);
+  const donePhotos = useMemo(
+    () => photos.filter((photo) => photo.status === "done" && photo.id).map((photo) => photo.id as string),
+    [photos],
+  );
+
   if (refused === "gone") return <ProductNotFound />;
   if (refused === "denied") return <NotAllowedToEdit />;
   if (refused === "ended") return <SessionEnded />;
 
   const back = product ? `${CATALOG}/${product.id}` : CATALOG;
   const single = form.options.length === 0;
-  const grid = combos(form.options);
-  const rows = activeRows(form);
-  const waiting = waitingPhotos(photos);
-  const refusedPhoto = photos.some((photo) => photo.status === "refused");
-  const donePhotos = photos.filter((photo) => photo.status === "done" && photo.id).map((photo) => photo.id as string);
 
   const changeForm = (update: (current: FormState) => FormState) => {
     onEdit?.();
@@ -433,6 +439,7 @@ function Form({ product, initial, onEdit, onDetailsOpenChange }: { product?: Pro
                     locked={locked}
                     errors={errors}
                     form={form}
+                    grid={grid}
                     onName={(name) => setOption(option.key, (o) => ({ ...o, name }))}
                     onAdding={(adding) => setOption(option.key, (o) => ({ ...o, adding }))}
                     onAdd={() => addValue(option)}
@@ -580,6 +587,7 @@ function OptionCard({
   locked,
   errors,
   form,
+  grid,
   onName,
   onAdding,
   onAdd,
@@ -591,6 +599,7 @@ function OptionCard({
   locked: boolean;
   errors: Errors;
   form: FormState;
+  grid: Combo[];
   onName: (name: string) => void;
   onAdding: (value: string) => void;
   onAdd: () => void;
@@ -605,7 +614,7 @@ function OptionCard({
   const archiving = option.values.filter(
     (value) =>
       value.removed &&
-      combos(form.options).some((combo) => combo.values.some((v) => v.key === value.key) && form.variants[combo.key]?.hasHistory),
+      grid.some((combo) => combo.values.some((v) => v.key === value.key) && form.variants[combo.key]?.hasHistory),
   );
 
   function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
@@ -1012,7 +1021,7 @@ function VariantSheet({
                     onClick={() => setDraft((d) => ({ ...d, photoId: id }))}
                   >
                     {/* eslint-disable-next-line @next/next/no-img-element -- served by the API with the session cookie */}
-                    <img className={styles.image} src={photoUrl(id, "thumb")} alt="" />
+                    <img className={styles.image} src={photoUrl(id, "thumb")} alt="" loading="lazy" decoding="async" />
                   </button>
                 );
               })}

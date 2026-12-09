@@ -40,7 +40,7 @@ function Thumb({ store, version, large }: { store: Pick<Store, "id" | "name" | "
     return (
       <div className={classes}>
         {/* eslint-disable-next-line @next/next/no-img-element -- served by the API with the session cookie; not an optimisable static image */}
-        <img className={styles.image} src={logoUrl(store.id, version)} alt={t("logoOf", { name: store.name })} onError={() => setFailed(true)} />
+        <img className={styles.image} src={logoUrl(store.id, version)} alt={t("logoOf", { name: store.name })} loading="lazy" decoding="async" onError={() => setFailed(true)} />
       </div>
     );
   }
