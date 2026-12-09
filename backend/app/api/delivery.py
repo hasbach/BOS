@@ -8,10 +8,11 @@ from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from flask import Blueprint, Response, jsonify, request
+from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
 from flask.typing import ResponseReturnValue
 
 from app.api.common import client_ip, json_body, require_record, validation_failed
+from app.core.db import engine_of
 from app.core.idempotency import idempotent
 from app.core.permissions import require
 from app.core.request_context import (
@@ -20,6 +21,7 @@ from app.core.request_context import (
     not_found_in_tenant,
     request_db,
 )
+from app.core.tenancy import tenant_transaction
 from app.errors import ApiError
 from app.services import delivery
 from app.services.common import NotFound
@@ -266,11 +268,19 @@ def export_manifest() -> ResponseReturnValue:
         errors["status"] = "invalid"
     if errors:
         raise validation_failed(errors)
-    content = delivery.export_manifest_csv(
-        request_db(), current_user().access, courier_id=courier_id, status=status
-    )
+    engine = engine_of(current_app)
+    user = current_user()
+    tenant_id = user.tenant_id
+    access = user.access
+
+    def _generate() -> Iterator[str]:
+        with tenant_transaction(engine, tenant_id) as db:
+            yield from delivery.iter_manifest_csv(
+                db, access, courier_id=courier_id, status=status
+            )
+
     return Response(
-        content,
+        stream_with_context(_generate()),
         status=200,
         mimetype="text/csv",
         headers={"Content-Disposition": 'attachment; filename="bos-manifest.csv"'},
@@ -372,10 +382,9 @@ def record_remittance() -> ResponseReturnValue:
         return eid, (jsonify(res), 201)
 
     def _replay(eid: uuid.UUID) -> ResponseReturnValue:
-        entries = delivery.list_settlement_entries(request_db(), courier_id=courier_id, limit=50)
-        for e in entries:
-            if e["id"] == str(eid):
-                return jsonify(e), 201
+        entry = delivery.get_settlement_entry(request_db(), eid)
+        if entry is not None:
+            return jsonify(entry), 201
         return jsonify({"id": str(eid)}), 201
 
     return idempotent("settlement", create=_create, replay=_replay)

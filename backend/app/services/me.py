@@ -49,31 +49,35 @@ def visible_stores(db: Session, user_id: uuid.UUID, access: Access) -> list[dict
 
 
 def build_me(db: Session, user_id: uuid.UUID, tenant_id: uuid.UUID) -> dict[str, Any]:
-    user = db.execute(
+    row = db.execute(
         text(
-            "SELECT id, name, phone_e164, email, locale, roles, all_stores FROM users "
-            "WHERE id = :id AND tenant_id = :tenant_id"
+            "SELECT u.id, u.name, u.phone_e164, u.email, u.locale, u.roles, u.all_stores, "
+            "t.id AS tenant_id, t.name AS tenant_name, t.edition AS tenant_edition "
+            "FROM users u "
+            "JOIN tenants t ON t.id = u.tenant_id "
+            "WHERE u.id = :id AND u.tenant_id = :tenant_id"
         ),
         {"id": user_id, "tenant_id": tenant_id},
     ).one()
-    business = db.execute(
-        text("SELECT id, name, edition FROM tenants WHERE id = :id"), {"id": tenant_id}
-    ).one()
-    roles = [Role(role) for role in user.roles]
-    access = Access(roles=frozenset(roles), all_stores=user.all_stores, store_ids=frozenset())
+    roles = [Role(role) for role in row.roles]
+    access = Access(roles=frozenset(roles), all_stores=row.all_stores, store_ids=frozenset())
     return {
         "user": {
-            "id": str(user.id),
-            "name": user.name,
-            "phone": user.phone_e164,
-            "email": user.email,
-            "locale": user.locale,
+            "id": str(row.id),
+            "name": row.name,
+            "phone": row.phone_e164,
+            "email": row.email,
+            "locale": row.locale,
             "roles": [str(role) for role in roles],
         },
-        "business": {"id": str(business.id), "name": business.name, "edition": business.edition},
+        "business": {
+            "id": str(row.tenant_id),
+            "name": row.tenant_name,
+            "edition": row.tenant_edition,
+        },
         "permissions": sorted(access.permissions),
         "all_stores": access.sees_all_stores,
-        "stores": visible_stores(db, user.id, access),
+        "stores": visible_stores(db, row.id, access),
         "tabs": tabs_for(roles),
         "start_tab": start_tab_for(roles),
     }

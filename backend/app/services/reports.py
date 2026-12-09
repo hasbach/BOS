@@ -9,6 +9,8 @@ from __future__ import annotations
 import csv
 import io
 import uuid
+from collections.abc import Iterator
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
@@ -25,6 +27,8 @@ def kpi_summary(
     store_id: uuid.UUID | None = None,
     source_channel: str | None = None,
     courier_id: uuid.UUID | None = None,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
 ) -> dict[str, Any]:
     where = ["o.sales_status <> 'draft'", "o.currency = :currency"]
     params: dict[str, Any] = {"currency": currency}
@@ -44,6 +48,12 @@ def kpi_summary(
             "EXISTS (SELECT 1 FROM shipments sh WHERE sh.order_id = o.id AND sh.courier_id = :cid)"
         )
         params["cid"] = courier_id
+    if date_from is not None:
+        where.append("o.created_at >= :date_from")
+        params["date_from"] = date_from
+    if date_to is not None:
+        where.append("o.created_at <= :date_to")
+        params["date_to"] = date_to
 
     w = " AND ".join(where)
     row = db.execute(
@@ -70,6 +80,12 @@ def kpi_summary(
     if courier_id is not None:
         settle_where.append("courier_id = :cid")
         settle_params["cid"] = courier_id
+    if date_from is not None:
+        settle_where.append("created_at >= :date_from")
+        settle_params["date_from"] = date_from
+    if date_to is not None:
+        settle_where.append("created_at <= :date_to")
+        settle_params["date_to"] = date_to
 
     srow = db.execute(
         text(
@@ -129,17 +145,22 @@ def kpi_summary(
     }
 
 
-def export_orders_csv(db: Session) -> str:
-    rows = db.execute(
-        text(
-            "SELECT o.order_number, o.created_at, s.name AS source_store, o.source_channel, "
-            "o.customer_name, o.customer_phone, o.sales_status, o.fulfillment_status, "
-            "o.delivery_status, o.payment_status, o.currency, o.subtotal, o.delivery_fee, "
-            "o.discount_amount, o.total_cod "
-            "FROM orders o JOIN stores s ON s.id = o.source_store_id "
-            "ORDER BY o.created_at DESC"
-        )
-    )
+def iter_orders_csv(
+    db: Session,
+    *,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+) -> Iterator[str]:
+    where: list[str] = []
+    params: dict[str, Any] = {}
+    if date_from is not None:
+        where.append("o.created_at >= :date_from")
+        params["date_from"] = date_from
+    if date_to is not None:
+        where.append("o.created_at <= :date_to")
+        params["date_to"] = date_to
+    where_sql = f"WHERE {' AND '.join(where)} " if where else ""
+
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(
@@ -160,6 +181,22 @@ def export_orders_csv(db: Session) -> str:
             "discount_amount",
             "total_cod",
         ]
+    )
+    yield buf.getvalue()
+    buf.seek(0)
+    buf.truncate(0)
+
+    rows = db.execute(
+        text(
+            "SELECT o.order_number, o.created_at, s.name AS source_store, o.source_channel, "  # noqa: S608
+            "o.customer_name, o.customer_phone, o.sales_status, o.fulfillment_status, "
+            "o.delivery_status, o.payment_status, o.currency, o.subtotal, o.delivery_fee, "
+            "o.discount_amount, o.total_cod "
+            "FROM orders o JOIN stores s ON s.id = o.source_store_id "
+            f"{where_sql}"
+            "ORDER BY o.created_at DESC"
+        ).execution_options(yield_per=500),
+        params,
     )
     for r in rows:
         cur = str(r.currency)
@@ -182,4 +219,15 @@ def export_orders_csv(db: Session) -> str:
                 fmt_money(Decimal(r.total_cod), cur),
             ]
         )
-    return buf.getvalue()
+        yield buf.getvalue()
+        buf.seek(0)
+        buf.truncate(0)
+
+
+def export_orders_csv(
+    db: Session,
+    *,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+) -> str:
+    return "".join(iter_orders_csv(db, date_from=date_from, date_to=date_to))
