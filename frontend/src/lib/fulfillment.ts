@@ -145,13 +145,13 @@ export interface ReportSummary {
 }
 
 // Packing
-export async function listPackingQueue(): Promise<PackingQueueItem[]> {
-  const res = await api.get<{ queue: PackingQueueItem[] }>("/packing/queue");
+export async function listPackingQueue(signal?: AbortSignal): Promise<PackingQueueItem[]> {
+  const res = await api.get<{ queue: PackingQueueItem[] }>("/packing/queue", { signal });
   return res.queue;
 }
 
-export async function getPicklist(orderId: string): Promise<Picklist> {
-  return api.get<Picklist>(`/packing/orders/${orderId}`);
+export async function getPicklist(orderId: string, signal?: AbortSignal): Promise<Picklist> {
+  return api.get<Picklist>(`/packing/orders/${orderId}`, { signal });
 }
 
 export async function startPicking(orderId: string): Promise<Picklist> {
@@ -181,8 +181,8 @@ export async function markOrderPacked(orderId: string, overrideReason?: string):
 }
 
 // Couriers & Shipments
-export async function listCouriers(): Promise<Courier[]> {
-  const res = await api.get<{ couriers: Courier[] }>("/couriers");
+export async function listCouriers(signal?: AbortSignal): Promise<Courier[]> {
+  const res = await api.get<{ couriers: Courier[] }>("/couriers", { signal });
   return res.couriers;
 }
 
@@ -193,11 +193,14 @@ export async function createCourier(
   return api.post<Courier>("/couriers", body, { idempotencyKey });
 }
 
-export async function listShipments(params?: {
-  courier_id?: string;
-  status?: DeliveryStatus;
-}): Promise<Shipment[]> {
-  const res = await api.get<{ shipments: Shipment[] }>("/delivery/shipments", { query: params });
+export async function listShipments(
+  params?: {
+    courier_id?: string;
+    status?: DeliveryStatus;
+  },
+  signal?: AbortSignal,
+): Promise<Shipment[]> {
+  const res = await api.get<{ shipments: Shipment[] }>("/delivery/shipments", { query: params, signal });
   return res.shipments;
 }
 
@@ -229,16 +232,24 @@ export function manifestDownloadUrl(courierId?: string, status = "with_courier")
 }
 
 // Settlements
-export async function getSettlementSummary(currency: Currency = "USD"): Promise<CourierSettlementSummary[]> {
+export async function getSettlementSummary(
+  currency: Currency = "USD",
+  signal?: AbortSignal,
+): Promise<CourierSettlementSummary[]> {
   const res = await api.get<{ couriers: CourierSettlementSummary[] }>("/settlements/summary", {
     query: { currency },
+    signal,
   });
   return res.couriers;
 }
 
-export async function listSettlementEntries(courierId?: string): Promise<SettlementEntry[]> {
+export async function listSettlementEntries(
+  courierId?: string,
+  signal?: AbortSignal,
+): Promise<SettlementEntry[]> {
   const res = await api.get<{ entries: SettlementEntry[] }>("/settlements/entries", {
     query: { courier_id: courierId },
+    signal,
   });
   return res.entries;
 }
@@ -260,8 +271,8 @@ export async function recordRemittance(
 }
 
 // Returns
-export async function listReturns(status?: string): Promise<OrderReturn[]> {
-  const res = await api.get<{ returns: OrderReturn[] }>("/returns", { query: { status } });
+export async function listReturns(status?: string, signal?: AbortSignal): Promise<OrderReturn[]> {
+  const res = await api.get<{ returns: OrderReturn[] }>("/returns", { query: { status }, signal });
   return res.returns;
 }
 
@@ -274,13 +285,16 @@ export async function inspectReturn(
 }
 
 // Reports
-export async function getReportSummary(params?: {
-  currency?: Currency;
-  store_id?: string;
-  courier_id?: string;
-  source_channel?: string;
-}): Promise<ReportSummary> {
-  return api.get<ReportSummary>("/reports/summary", { query: params });
+export async function getReportSummary(
+  params?: {
+    currency?: Currency;
+    store_id?: string;
+    courier_id?: string;
+    source_channel?: string;
+  },
+  signal?: AbortSignal,
+): Promise<ReportSummary> {
+  return api.get<ReportSummary>("/reports/summary", { query: params, signal });
 }
 
 export function ordersReportCsvUrl(): string {

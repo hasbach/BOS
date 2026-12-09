@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
 
 import { AppBar } from "@/components/AppBar";
@@ -38,6 +38,10 @@ import styles from "./inbox.module.css";
 type Tab = "conversations" | "connections";
 const STATUSES: CoexistenceStatus[] = ["pending", "eligible", "not_eligible", "connected"];
 
+function isAbortError(err: unknown): boolean {
+  return (err instanceof DOMException || err instanceof Error) && err.name === "AbortError";
+}
+
 export function InboxWorkspace() {
   const t = useTranslations("chat");
   const tSales = useTranslations("sales");
@@ -47,10 +51,13 @@ export function InboxWorkspace() {
 
   const canManage = me.permissions.includes("store.manage");
   const [tab, setTab] = useState<Tab>("conversations");
-  const [tick, setTick] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [connectionsLoading, setConnectionsLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ tone: "info" | "bad" | "warn"; text: string } | null>(null);
+
+  const connectionsLoadedRef = useRef(false);
+  const unmountAbortRef = useRef<AbortController | null>(null);
 
   const [conversations, setConversations] = useState<WhatsAppConversationSummary[]>([]);
   const [connections, setConnections] = useState<WhatsAppConnection[]>([]);
@@ -78,35 +85,68 @@ export function InboxWorkspace() {
   const effectiveEditStoreId = editStoreId || stores[0]?.id || "";
 
   useEffect(() => {
-    let mounted = true;
-    Promise.all([listConversations(), listWhatsAppConnections()])
-      .then(([convs, conns]) => {
-        if (!mounted) return;
+    const controller = new AbortController();
+    unmountAbortRef.current = controller;
+    return () => {
+      controller.abort();
+      unmountAbortRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    listConversations(undefined, controller.signal)
+      .then((convs) => {
+        if (controller.signal.aborted) return;
         setConversations(convs);
-        setConnections(conns);
         setLoading(false);
       })
       .catch((err) => {
-        if (!mounted) return;
+        if (controller.signal.aborted || isAbortError(err)) return;
         setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
         setLoading(false);
       });
     return () => {
-      mounted = false;
+      controller.abort();
     };
-  }, [tick, tErrors]);
+  }, [tErrors]);
 
-  const reload = () => setTick((n) => n + 1);
+  useEffect(() => {
+    if (!canManage || tab !== "connections" || connectionsLoadedRef.current) return;
+    const controller = new AbortController();
+    const loadConnections = async () => {
+      setConnectionsLoading(true);
+      try {
+        const conns = await listWhatsAppConnections(controller.signal);
+        if (controller.signal.aborted) return;
+        setConnections(conns);
+        connectionsLoadedRef.current = true;
+        setConnectionsLoading(false);
+      } catch (err) {
+        if (controller.signal.aborted || isAbortError(err)) return;
+        setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+        setConnectionsLoading(false);
+      }
+    };
+    void loadConnections();
+    return () => {
+      controller.abort();
+    };
+  }, [canManage, tab, tErrors]);
 
   const openThread = async (convId: string) => {
     setBusy(true);
     setBanner(null);
+    const signal = unmountAbortRef.current?.signal;
     try {
-      setActive(await getConversation(convId));
+      const detail = await getConversation(convId, signal);
+      if (!signal?.aborted) setActive(detail);
     } catch (err) {
-      setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      if (!signal?.aborted && !isAbortError(err)) {
+        setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      }
     } finally {
-      setBusy(false);
+      if (!signal?.aborted) setBusy(false);
     }
   };
 
@@ -114,6 +154,7 @@ export function InboxWorkspace() {
     if (!effectiveNewStoreId || !newPhone.trim()) return;
     setBusy(true);
     setBanner(null);
+    const signal = unmountAbortRef.current?.signal;
     try {
       const conv = await openConversation({
         store_id: effectiveNewStoreId,
@@ -123,11 +164,14 @@ export function InboxWorkspace() {
       setNewPhone("");
       setNewName("");
       setActive(conv);
-      reload();
+      const convs = await listConversations(undefined, signal);
+      if (!signal?.aborted) setConversations(convs);
     } catch (err) {
-      setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      if (!signal?.aborted && !isAbortError(err)) {
+        setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      }
     } finally {
-      setBusy(false);
+      if (!signal?.aborted) setBusy(false);
     }
   };
 
@@ -135,6 +179,7 @@ export function InboxWorkspace() {
     if (!active || !replyText.trim()) return;
     setBusy(true);
     setBanner(null);
+    const signal = unmountAbortRef.current?.signal;
     try {
       await sendChatMessage(
         active.id,
@@ -146,12 +191,20 @@ export function InboxWorkspace() {
         crypto.randomUUID(),
       );
       setReplyText("");
-      setActive(await getConversation(active.id));
-      reload();
+      const [detail, convs] = await Promise.all([
+        getConversation(active.id, signal),
+        listConversations(undefined, signal),
+      ]);
+      if (!signal?.aborted) {
+        setActive(detail);
+        setConversations(convs);
+      }
     } catch (err) {
-      setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      if (!signal?.aborted && !isAbortError(err)) {
+        setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      }
     } finally {
-      setBusy(false);
+      if (!signal?.aborted) setBusy(false);
     }
   };
 
@@ -159,15 +212,24 @@ export function InboxWorkspace() {
     if (!active || !simText.trim()) return;
     setBusy(true);
     setBanner(null);
+    const signal = unmountAbortRef.current?.signal;
     try {
       await simulateInboundMessage(active.id, simText.trim());
       setSimText("");
-      setActive(await getConversation(active.id));
-      reload();
+      const [detail, convs] = await Promise.all([
+        getConversation(active.id, signal),
+        listConversations(undefined, signal),
+      ]);
+      if (!signal?.aborted) {
+        setActive(detail);
+        setConversations(convs);
+      }
     } catch (err) {
-      setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      if (!signal?.aborted && !isAbortError(err)) {
+        setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      }
     } finally {
-      setBusy(false);
+      if (!signal?.aborted) setBusy(false);
     }
   };
 
@@ -175,6 +237,7 @@ export function InboxWorkspace() {
     if (!effectiveEditStoreId) return;
     setBusy(true);
     setBanner(null);
+    const signal = unmountAbortRef.current?.signal;
     try {
       await saveWhatsAppConnection({
         store_id: effectiveEditStoreId,
@@ -187,11 +250,17 @@ export function InboxWorkspace() {
       });
       setAccessToken("");
       setBanner({ tone: "info", text: t("connectionSaved") });
-      reload();
+      const conns = await listWhatsAppConnections(signal);
+      if (!signal?.aborted) {
+        setConnections(conns);
+        connectionsLoadedRef.current = true;
+      }
     } catch (err) {
-      setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      if (!signal?.aborted && !isAbortError(err)) {
+        setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      }
     } finally {
-      setBusy(false);
+      if (!signal?.aborted) setBusy(false);
     }
   };
 
@@ -335,7 +404,7 @@ export function InboxWorkspace() {
           ) : null}
 
           {banner ? <Banner tone={banner.tone}>{banner.text}</Banner> : null}
-          {loading ? <Loading /> : null}
+          {loading || (tab === "connections" && connectionsLoading) ? <Loading /> : null}
 
           {!loading && tab === "conversations" ? (
             <>
@@ -401,7 +470,7 @@ export function InboxWorkspace() {
             </>
           ) : null}
 
-          {!loading && tab === "connections" && canManage ? (
+          {!loading && !connectionsLoading && tab === "connections" && canManage ? (
             <>
               {connections.map((c) => (
                 <Card key={c.store_id}>

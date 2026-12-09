@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
 
 import { AppBar } from "@/components/AppBar";
@@ -44,6 +44,10 @@ import styles from "./delivery.module.css";
 type Section = "shipments" | "settlements" | "couriers" | "returns";
 const OUTCOMES: DeliveryStatus[] = ["delivered", "failed", "rescheduled", "returning", "returned", "lost"];
 
+function isAbortError(err: unknown): boolean {
+  return (err instanceof DOMException || err instanceof Error) && err.name === "AbortError";
+}
+
 export function DeliveryWorkspace() {
   const t = useTranslations("delivery");
   const tOrders = useTranslations("orders");
@@ -52,10 +56,17 @@ export function DeliveryWorkspace() {
   const me = useMe();
 
   const [section, setSection] = useState<Section>("shipments");
-  const [tick, setTick] = useState(0);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ tone: "info" | "bad"; text: string } | null>(null);
+
+  const loadedRef = useRef({
+    shipments: false,
+    couriers: false,
+    settlements: false,
+    returns: false,
+  });
+  const unmountAbortRef = useRef<AbortController | null>(null);
 
   // Data
   const [readyOrders, setReadyOrders] = useState<OrderSummary[]>([]);
@@ -86,36 +97,111 @@ export function DeliveryWorkspace() {
   const canRestock = me.permissions.includes("stock.adjust");
 
   useEffect(() => {
-    let active = true;
-    Promise.all([
-      listOrders({ sales_status: "confirmed", fulfillment_status: "packed", limit: 30 }),
-      listShipments(),
-      listCouriers(),
-      getSettlementSummary("USD"),
-      listSettlementEntries(),
-      listReturns(),
-    ])
-      .then(([packed, sh, crs, sums, ents, rets]) => {
-        if (!active) return;
-        setReadyOrders(packed);
-        setShipments(sh);
-        setCouriers(crs);
-        setSummaries(sums);
-        setEntries(ents);
-        setReturnsList(rets);
+    const controller = new AbortController();
+    unmountAbortRef.current = controller;
+    return () => {
+      controller.abort();
+      unmountAbortRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = controller.signal;
+
+    const loadSection = async () => {
+      const tasks: Promise<void>[] = [];
+
+      if (section === "shipments") {
+        if (!loadedRef.current.shipments) {
+          tasks.push(
+            Promise.all([
+              listOrders({ sales_status: "confirmed", fulfillment_status: "packed", limit: 30 }, signal),
+              listShipments(undefined, signal),
+            ]).then(([packed, sh]) => {
+              if (signal.aborted) return;
+              setReadyOrders(packed);
+              setShipments(sh);
+              loadedRef.current.shipments = true;
+            }),
+          );
+        }
+        if (!loadedRef.current.couriers) {
+          tasks.push(
+            listCouriers(signal).then((crs) => {
+              if (signal.aborted) return;
+              setCouriers(crs);
+              loadedRef.current.couriers = true;
+            }),
+          );
+        }
+      } else if (section === "settlements") {
+        if (!loadedRef.current.settlements) {
+          tasks.push(
+            Promise.all([
+              getSettlementSummary("USD", signal),
+              listSettlementEntries(undefined, signal),
+            ]).then(([sums, ents]) => {
+              if (signal.aborted) return;
+              setSummaries(sums);
+              setEntries(ents);
+              loadedRef.current.settlements = true;
+            }),
+          );
+        }
+        if (!loadedRef.current.couriers) {
+          tasks.push(
+            listCouriers(signal).then((crs) => {
+              if (signal.aborted) return;
+              setCouriers(crs);
+              loadedRef.current.couriers = true;
+            }),
+          );
+        }
+      } else if (section === "couriers") {
+        if (!loadedRef.current.couriers) {
+          tasks.push(
+            listCouriers(signal).then((crs) => {
+              if (signal.aborted) return;
+              setCouriers(crs);
+              loadedRef.current.couriers = true;
+            }),
+          );
+        }
+      } else if (section === "returns") {
+        if (!loadedRef.current.returns) {
+          tasks.push(
+            listReturns(undefined, signal).then((rets) => {
+              if (signal.aborted) return;
+              setReturnsList(rets);
+              loadedRef.current.returns = true;
+            }),
+          );
+        }
+      }
+
+      if (tasks.length === 0) {
         setLoading(false);
-      })
-      .catch((err) => {
-        if (!active) return;
+        return;
+      }
+
+      setLoading(true);
+      try {
+        await Promise.all(tasks);
+        if (!signal.aborted) setLoading(false);
+      } catch (err) {
+        if (signal.aborted || isAbortError(err)) return;
         setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
         setLoading(false);
-      });
-    return () => {
-      active = false;
+      }
     };
-  }, [tick, tErrors]);
 
-  const reload = () => setTick((n) => n + 1);
+    void loadSection();
+    return () => {
+      controller.abort();
+    };
+  }, [section, tErrors]);
+
   const effectiveCourierId = selectedCourier || couriers[0]?.id || "";
   const effectiveRemCourierId = remCourierId || couriers[0]?.id || "";
 
@@ -123,6 +209,7 @@ export function DeliveryWorkspace() {
     if (!effectiveCourierId) return;
     setBusy(true);
     setBanner(null);
+    const signal = unmountAbortRef.current?.signal;
     try {
       await dispatchShipment(
         { order_id: orderId, courier_id: effectiveCourierId, tracking_ref: trackingRef || null },
@@ -130,25 +217,46 @@ export function DeliveryWorkspace() {
       );
       setTrackingRef("");
       setBanner({ tone: "info", text: t("dispatched") });
-      reload();
+      const [packed, sh] = await Promise.all([
+        listOrders({ sales_status: "confirmed", fulfillment_status: "packed", limit: 30 }, signal),
+        listShipments(undefined, signal),
+      ]);
+      if (!signal?.aborted) {
+        setReadyOrders(packed);
+        setShipments(sh);
+        loadedRef.current.shipments = true;
+        loadedRef.current.settlements = false;
+      }
     } catch (err) {
-      setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      if (!signal?.aborted && !isAbortError(err)) {
+        setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      }
     } finally {
-      setBusy(false);
+      if (!signal?.aborted) setBusy(false);
     }
   };
 
   const handleStatusUpdate = async (shipmentId: string, status: DeliveryStatus) => {
     setBusy(true);
     setBanner(null);
+    const signal = unmountAbortRef.current?.signal;
     try {
       await updateShipmentStatus(shipmentId, status);
       setBanner({ tone: "info", text: t("statusUpdated") });
-      reload();
+      const sh = await listShipments(undefined, signal);
+      if (!signal?.aborted) {
+        setShipments(sh);
+        if (status === "delivered" || status === "returned") {
+          loadedRef.current.settlements = false;
+          loadedRef.current.returns = false;
+        }
+      }
     } catch (err) {
-      setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      if (!signal?.aborted && !isAbortError(err)) {
+        setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      }
     } finally {
-      setBusy(false);
+      if (!signal?.aborted) setBusy(false);
     }
   };
 
@@ -156,6 +264,7 @@ export function DeliveryWorkspace() {
     if (!courierName.trim()) return;
     setBusy(true);
     setBanner(null);
+    const signal = unmountAbortRef.current?.signal;
     try {
       await createCourier(
         {
@@ -169,11 +278,17 @@ export function DeliveryWorkspace() {
       setCourierName("");
       setCourierPhone("");
       setBanner({ tone: "info", text: t("courierSaved") });
-      reload();
+      const crs = await listCouriers(signal);
+      if (!signal?.aborted) {
+        setCouriers(crs);
+        loadedRef.current.couriers = true;
+      }
     } catch (err) {
-      setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      if (!signal?.aborted && !isAbortError(err)) {
+        setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      }
     } finally {
-      setBusy(false);
+      if (!signal?.aborted) setBusy(false);
     }
   };
 
@@ -181,6 +296,7 @@ export function DeliveryWorkspace() {
     if (!effectiveRemCourierId || !remAmount.trim()) return;
     setBusy(true);
     setBanner(null);
+    const signal = unmountAbortRef.current?.signal;
     try {
       await recordRemittance(
         {
@@ -197,25 +313,42 @@ export function DeliveryWorkspace() {
       setRemRef("");
       setRemNote("");
       setBanner({ tone: "info", text: t("entrySaved") });
-      reload();
+      const [sums, ents] = await Promise.all([
+        getSettlementSummary("USD", signal),
+        listSettlementEntries(undefined, signal),
+      ]);
+      if (!signal?.aborted) {
+        setSummaries(sums);
+        setEntries(ents);
+        loadedRef.current.settlements = true;
+      }
     } catch (err) {
-      setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      if (!signal?.aborted && !isAbortError(err)) {
+        setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      }
     } finally {
-      setBusy(false);
+      if (!signal?.aborted) setBusy(false);
     }
   };
 
   const handleInspect = async (returnId: string, action: "restock" | "damaged") => {
     setBusy(true);
     setBanner(null);
+    const signal = unmountAbortRef.current?.signal;
     try {
       await inspectReturn(returnId, action);
       setBanner({ tone: "info", text: t("returnInspected") });
-      reload();
+      const rets = await listReturns(undefined, signal);
+      if (!signal?.aborted) {
+        setReturnsList(rets);
+        loadedRef.current.returns = true;
+      }
     } catch (err) {
-      setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      if (!signal?.aborted && !isAbortError(err)) {
+        setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      }
     } finally {
-      setBusy(false);
+      if (!signal?.aborted) setBusy(false);
     }
   };
 
