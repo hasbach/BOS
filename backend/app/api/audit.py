@@ -29,14 +29,16 @@ PAGE_SIZE = 50
 # Names are read now, so a renamed store, user or product shows its current name (M1 targets:
 # a product's English name else its Arabic name, a variant's SKU, an allocation's request key,
 # an import's file name). Every lookup is one join in this single query (no query per entry),
-# and every join is narrowed to the entry's own business on top of row-level security: an id
-# of another business (for example one a refused request probed for) never resolves to a name.
-_QUERY = text(
+# deferred to the <=51 rows in the ``page`` CTE so index-only/ordered pagination runs before
+# the nine lookups. Every join is narrowed to the entry's own business on top of row-level
+# security: an id of another business (for example one a refused request probed for) never
+# resolves to a name.
+_PAGE_JOINS = (
     "SELECT e.id, e.at, e.event, e.actor_type, e.actor_id, e.target_type, e.target_id, e.data, "
     "actor.name AS actor_name, "
     "COALESCE(tu.name, ts.name, ti.invitee_name, tt.name, "
     "         tp.name_en, tp.name_ar, tv.sku, ta.request_key, tb.file_name) AS target_name "
-    "FROM audit_entries e "
+    "FROM page e "
     "LEFT JOIN users actor ON e.actor_type = 'user' AND actor.id = e.actor_id "
     "     AND actor.tenant_id = e.tenant_id "
     "LEFT JOIN users tu ON e.target_type = 'user' AND tu.id = e.target_id "
@@ -55,13 +57,42 @@ _QUERY = text(
     "     AND ta.tenant_id = e.tenant_id "
     "LEFT JOIN import_batches tb ON e.target_type = 'import_batch' AND tb.id = e.target_id "
     "     AND tb.tenant_id = e.tenant_id "
-    "WHERE e.tenant_id = :tenant_id "
-    "AND (CAST(:event AS text) IS NULL OR e.event = CAST(:event AS text)) "
-    "AND (CAST(:actor_id AS uuid) IS NULL OR e.actor_id = CAST(:actor_id AS uuid)) "
-    "AND (CAST(:at AS timestamptz) IS NULL "
-    "     OR (e.at, e.id) < (CAST(:at AS timestamptz), CAST(:id AS uuid))) "
-    "ORDER BY e.at DESC, e.id DESC LIMIT :limit"
+    "ORDER BY e.at DESC, e.id DESC"
 )
+
+
+def _build_audit_query(
+    *,
+    tenant_id: uuid.UUID,
+    event: str | None,
+    actor_id: uuid.UUID | None,
+    position: tuple[datetime, uuid.UUID] | None,
+    limit: int = PAGE_SIZE + 1,
+) -> tuple[str, dict[str, Any]]:
+    where = ["e.tenant_id = :tenant_id"]
+    params: dict[str, Any] = {"tenant_id": tenant_id, "limit": limit}
+    if event is not None:
+        where.append("e.event = :event")
+        params["event"] = event
+    if actor_id is not None:
+        where.append("e.actor_id = :actor_id")
+        params["actor_id"] = actor_id
+    if position is not None:
+        where.append("(e.at, e.id) < (:at, :id)")
+        params["at"] = position[0]
+        params["id"] = position[1]
+    sql = (
+        "WITH page AS ("  # noqa: S608
+        "  SELECT e.id, e.tenant_id, e.at, e.event, e.actor_type, e.actor_id, "
+        "         e.target_type, e.target_id, e.data "
+        "  FROM audit_entries e "
+        f" WHERE {' AND '.join(where)} "
+        "  ORDER BY e.at DESC, e.id DESC "
+        "  LIMIT :limit"
+        ") "
+        f"{_PAGE_JOINS}"
+    )
+    return sql, params
 
 
 @bp.get("/audit")
@@ -73,21 +104,14 @@ def history() -> ResponseReturnValue:
     position = _position(request.args.get("cursor"), errors)
     if errors:
         raise validation_failed(errors)
-    rows = (
-        request_db()
-        .execute(
-            _QUERY,
-            {
-                "tenant_id": user.tenant_id,
-                "event": request.args.get("event") or None,
-                "actor_id": actor_id,
-                "at": position[0] if position else None,
-                "id": position[1] if position else None,
-                "limit": PAGE_SIZE + 1,
-            },
-        )
-        .all()
+    sql, params = _build_audit_query(
+        tenant_id=user.tenant_id,
+        event=request.args.get("event") or None,
+        actor_id=actor_id,
+        position=position,
+        limit=PAGE_SIZE + 1,
     )
+    rows = request_db().execute(text(sql), params).all()
     more = len(rows) > PAGE_SIZE
     rows = rows[:PAGE_SIZE]
     return jsonify(
