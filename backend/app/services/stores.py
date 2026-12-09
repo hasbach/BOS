@@ -272,20 +272,25 @@ def update_store(
 @dataclass(frozen=True)
 class Logo:
     store_status: str
+    logo_file_id: uuid.UUID | None
     storage_path: str | None
 
 
 def logo(db: Session, store_id: uuid.UUID) -> Logo:
     row = db.execute(
         text(
-            "SELECT s.status, f.storage_path FROM stores s "
+            "SELECT s.status, s.logo_file_id, f.storage_path FROM stores s "
             "LEFT JOIN files f ON f.id = s.logo_file_id WHERE s.id = :id"
         ),
         {"id": store_id},
     ).one_or_none()
     if row is None:
         raise NotFound("store", store_id)
-    return Logo(store_status=row.status, storage_path=row.storage_path)
+    return Logo(
+        store_status=row.status,
+        logo_file_id=row.logo_file_id,
+        storage_path=row.storage_path,
+    )
 
 
 def _locked_logo(db: Session, store_id: uuid.UUID) -> Any:
