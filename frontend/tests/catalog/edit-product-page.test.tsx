@@ -149,12 +149,12 @@ describe("server-first product edit", () => {
     })));
   });
 
-  it("does not ask for edit data for catalog viewers", async () => {
+  it("does not seed edit data for catalog viewers", async () => {
     const staff = catalogStaff();
-    const fetch = server(staff);
+    server(staff);
     const html = renderToString(wrap(await open(), staff));
     expect(html).toContain(en.catalog.notAllowed.title);
-    expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(["/api/v1/me"]);
+    expect(html).not.toContain(JEANS.name_en);
   });
 
   it("rejects malformed edit options and retains the original not-found fallback", async () => {

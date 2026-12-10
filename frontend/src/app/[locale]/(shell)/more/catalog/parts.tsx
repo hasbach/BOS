@@ -1,17 +1,17 @@
 "use client";
 
 import { useLocale, useTranslations } from "next-intl";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { ReactNode } from "react";
 
 import { AppBar } from "@/components/AppBar";
+import { useBusinessSettings } from "@/components/BusinessSettingsProvider";
+import type { BusinessSettings } from "@/components/BusinessSettingsProvider";
 import { Chip } from "@/components/Chip";
 import { ImageIcon, StoreIcon } from "@/components/icons";
 import { LinkButton } from "@/components/LinkButton";
 import { Screen, ScreenBody, ScreenFooter, StatusHeader } from "@/components/Screen";
 import { useMeStores } from "@/components/StoresProvider";
-import { api } from "@/lib/api";
-import type { Business } from "@/lib/business";
 import { CATALOG, photoUrl } from "@/lib/catalog";
 import type { ProductSummary, StockState } from "@/lib/catalog";
 import { formatAmount } from "@/lib/money";
@@ -19,6 +19,9 @@ import { useMe } from "@/lib/session";
 import type { Currency } from "@/lib/types";
 
 import styles from "./catalog.module.css";
+
+export { useBusinessSettings };
+export type { BusinessSettings };
 
 /** What the signed-in person may do on the catalog screens. The server still decides every request. */
 export function useCatalogAccess() {
@@ -28,29 +31,6 @@ export function useCatalogAccess() {
     manage: permissions.includes("catalog.manage"),
     adjust: permissions.includes("stock.adjust"),
   };
-}
-
-export interface BusinessSettings {
-  /** LBP for 1 USD, or null until loaded (or when it could not be loaded: then nothing approximate is shown). */
-  rate: string | null;
-  lowDefault: number | null;
-}
-
-/**
- * The exchange rate and low-stock default from GET /business, for the "≈" amounts and the
- * "business default" wording. A failure only hides those hints; the screen works without them.
- */
-export function useBusinessSettings(): BusinessSettings {
-  const [settings, setSettings] = useState<BusinessSettings>({ rate: null, lowDefault: null });
-  useEffect(() => {
-    const controller = new AbortController();
-    api.get<Business>("/business", { signal: controller.signal }).then(
-      (business) => setSettings({ rate: business.usd_lbp_rate ?? null, lowDefault: typeof business.low_stock_default === "number" ? business.low_stock_default : null }),
-      () => undefined,
-    );
-    return () => controller.abort();
-  }, []);
-  return settings;
 }
 
 /** Option values as one line: "32 · Blue". */

@@ -87,10 +87,11 @@ describe("server-first stock history", () => {
     ["missing stock permission", catalogStaff()],
     ["missing catalog permission", catalogOwner({ permissions: ["stock.adjust"] })],
     ["language mismatch", arabicOwner],
-  ])("does not ask for history data with %s", async (_name, me) => {
-    const fetch = setup(me);
-    await open();
-    expect(fetch).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/\/me$/), expect.anything());
+  ])("does not seed history data with %s", async (_name, me) => {
+    setup(me);
+    const element = await open();
+    const html = renderToString(<NextIntlClientProvider locale="ar" messages={ar}><MeContext.Provider value={me}>{element}</MeContext.Provider></NextIntlClientProvider>);
+    expect(html).not.toContain("JN-SLIM-32-BLUE");
   });
 
   it.each([

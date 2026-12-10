@@ -1,13 +1,15 @@
 "use client";
 
 import { useLocale, useTranslations } from "next-intl";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 
 import { usePathname, useRouter } from "@/i18n/navigation";
 import { ApiError, isApiError, isSessionEnded, onApiRefusal } from "@/lib/api";
 import { errorMessage } from "@/lib/errors";
-import { MeContext, MeSetterContext, OpsMeContext, SIGN_IN_CODES, loadMe, loadOpsMe } from "@/lib/session";
+import { useSeed } from "@/lib/seed";
+import type { Seed } from "@/lib/seed";
+import { MeContext, MeSetterContext, OpsMeContext, SIGN_IN_CODES, ServerMeSyncContext, loadMe, loadOpsMe } from "@/lib/session";
 import type { Me, OpsMe } from "@/lib/types";
 
 import { ErrorState } from "./ErrorState";
@@ -235,7 +237,19 @@ function useMeRefresh(active: boolean, replace: (me: Me) => void, endSession: ()
     [replace, endSession],
   );
 
+  const syncServerMe = useCallback(
+    (me: Me, path: string) => {
+      if (!activeRef.current) return;
+      replace(me);
+      shownPath.current = path;
+      lastAt.current = Date.now();
+    },
+    [replace],
+  );
+
   // The next move between screens. The first render (seeded or just loaded) does not ask again.
+  // An SSR-seeded page runs SyncServerMe's effect first (children before parents), updating
+  // shownPath.current so this effect skips a redundant browser GET /me.
   useEffect(() => {
     if (shownPath.current === pathname) return;
     shownPath.current = pathname;
@@ -256,7 +270,25 @@ function useMeRefresh(active: boolean, replace: (me: Me) => void, endSession: ()
     };
   }, [refresh]);
 
-  return refresh;
+  return { refresh, syncServerMe };
+}
+
+/**
+ * Syncs a fresh server-loaded `me` from an SSR-seeded page into SessionGuard during soft navigation.
+ * Runs in a child effect (before SessionGuard's pathname effect), updating `me` and marking the
+ * current route as already refreshed so the browser skips a duplicate GET /api/v1/me.
+ */
+export function SyncServerMe({ me, seed }: { me?: Me; seed?: Seed<Me> }) {
+  const pathname = usePathname();
+  const sync = useContext(ServerMeSyncContext);
+  const seeded = useSeed(seed);
+  const value = me ?? seeded;
+
+  useEffect(() => {
+    if (value) sync(value, pathname);
+  }, [value, pathname, sync]);
+
+  return null;
 }
 
 /** True for operator API paths (handled by OpsGuard, never by the business guard). */
@@ -286,7 +318,7 @@ export function SessionGuard({ children, initialMe }: { children: ReactNode; ini
   }, [router]);
 
   const ready = state.k === "ready" && !ended;
-  const refresh = useMeRefresh(ready, replace, endSession);
+  const { refresh, syncServerMe } = useMeRefresh(ready, replace, endSession);
 
   useEffect(
     () =>
@@ -311,9 +343,11 @@ export function SessionGuard({ children, initialMe }: { children: ReactNode; ini
   if (state.k === "error") return <ErrorState message={errorMessage(t, state.error)} onRetry={retry} />;
   if (state.k === "loading" || mismatch) return <Loading label={t("shell.checking")} />;
   return (
-    <MeSetterContext.Provider value={replace}>
-      <MeContext.Provider value={state.value}>{children}</MeContext.Provider>
-    </MeSetterContext.Provider>
+    <ServerMeSyncContext.Provider value={syncServerMe}>
+      <MeSetterContext.Provider value={replace}>
+        <MeContext.Provider value={state.value}>{children}</MeContext.Provider>
+      </MeSetterContext.Provider>
+    </ServerMeSyncContext.Provider>
   );
 }
 

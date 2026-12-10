@@ -6,6 +6,7 @@ import type { Product } from "./catalog";
 import { catalogScreenScope } from "./catalogScreenSeed";
 import type { CatalogScreenSeed } from "./catalogScreenSeed";
 import { fetchServerData } from "./serverData";
+import type { ServerMe } from "./serverMe";
 import { getServerMe, toSeed } from "./serverSession";
 import type { MovementPage } from "./stock";
 
@@ -55,40 +56,54 @@ function isMovementPage(value: unknown): value is MovementPage {
 const safeId = (id: string) => /^[a-z0-9-]+$/i.test(id);
 const productPath = (id: string): `/catalog/products/${string}` => `/catalog/products/${id}`;
 
-async function screenSession(locale: string) {
-  const session = await getServerMe();
+function screenSession(session: ServerMe, locale: string) {
   if (session.k !== "ready" || session.me.user.locale !== locale || !session.me.permissions.includes("catalog.view")) return null;
   const scope = catalogScreenScope(session.me);
   return scope === null ? null : { scope, permissions: session.me.permissions };
 }
 
-export async function getServerProductDetail(locale: string, productId: string): Promise<CatalogScreenSeed<Product> | undefined> {
+async function loadServerData<T>(path: `/${string}`, valid: (body: unknown) => body is T): Promise<T | null> {
+  return fetchServerData(await cookies(), path, valid, { baseUrl: process.env.BOS_API_INTERNAL_URL });
+}
+
+export async function getServerProductDetail(
+  locale: string,
+  productId: string,
+  sessionPromise: Promise<ServerMe> = getServerMe(),
+): Promise<CatalogScreenSeed<Product> | undefined> {
   if (!safeId(productId)) return undefined;
-  const session = await screenSession(locale);
+  const [rawSession, product] = await Promise.all([sessionPromise, loadServerData(productPath(productId), isProduct)]);
+  const session = screenSession(rawSession, locale);
   if (!session) return undefined;
-  const product = await fetchServerData(await cookies(), productPath(productId), isProduct, { baseUrl: process.env.BOS_API_INTERNAL_URL });
   return toSeed(product && product.id.toLowerCase() === productId.toLowerCase() ? { scope: session.scope, data: product } : null);
 }
 
-export async function getServerProductEdit(locale: string, productId: string): Promise<CatalogScreenSeed<Product> | undefined> {
+export async function getServerProductEdit(
+  locale: string,
+  productId: string,
+  sessionPromise: Promise<ServerMe> = getServerMe(),
+): Promise<CatalogScreenSeed<Product> | undefined> {
   if (!safeId(productId)) return undefined;
-  const session = await screenSession(locale);
+  const [rawSession, product] = await Promise.all([sessionPromise, loadServerData(productPath(productId), isEditableProduct)]);
+  const session = screenSession(rawSession, locale);
   if (!session?.permissions.includes("catalog.manage")) return undefined;
-  const product = await fetchServerData(await cookies(), productPath(productId), isEditableProduct, { baseUrl: process.env.BOS_API_INTERNAL_URL });
   return toSeed(product && product.id.toLowerCase() === productId.toLowerCase() ? { scope: session.scope, data: product } : null);
 }
 
-export async function getServerStockHistory(locale: string, productId: string, variantId: string) {
+export async function getServerStockHistory(
+  locale: string,
+  productId: string,
+  variantId: string,
+  sessionPromise: Promise<ServerMe> = getServerMe(),
+) {
   if (!safeId(productId) || !safeId(variantId)) return undefined;
-  const session = await screenSession(locale);
-  if (!session?.permissions.includes("stock.adjust")) return undefined;
-
-  const jar = await cookies();
-  const options = { baseUrl: process.env.BOS_API_INTERNAL_URL };
-  const [product, page] = await Promise.all([
-    fetchServerData(jar, productPath(productId), isProduct, options),
-    fetchServerData(jar, `/catalog/variants/${variantId}/movements`, isMovementPage, options),
+  const [rawSession, product, page] = await Promise.all([
+    sessionPromise,
+    loadServerData(productPath(productId), isProduct),
+    loadServerData(`/catalog/variants/${variantId}/movements`, isMovementPage),
   ]);
+  const session = screenSession(rawSession, locale);
+  if (!session?.permissions.includes("stock.adjust")) return undefined;
   if (!product || !page || product.id.toLowerCase() !== productId.toLowerCase() || !product.variants.some((variant) => variant.id === variantId)) return undefined;
 
   // One clock for SSR and hydration, even if they fall on opposite sides of Beirut midnight.

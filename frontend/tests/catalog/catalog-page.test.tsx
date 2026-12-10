@@ -79,15 +79,24 @@ describe("server catalog page", () => {
     expect(clientFetch).toHaveBeenCalledExactlyOnceWith(`/api/v1/catalog/products${clientQuery}`, expect.anything());
   });
 
+  it("makes no server requests without a session", async () => {
+    const fetch = setup(catalogOwner(), undefined, "");
+    const element = await open();
+    expect(fetch).not.toHaveBeenCalled();
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(() => undefined)));
+    renderMe(element, catalogOwner());
+    expect(screen.queryByText("Slim blue jeans")).not.toBeInTheDocument();
+  });
+
   it.each([
-    ["missing session", catalogOwner(), "", 0],
-    ["locale mismatch", catalogOwner({ user: { ...catalogOwner().user, locale: "ar" } }), "session_test", 1],
-    ["no catalog permission", catalogOwner({ permissions: [] }), "session_test", 1],
-  ] as const)("does not load catalog data with %s", async (_name, me, token, calls) => {
-    const fetch = setup(me, undefined, token);
-    await open();
-    expect(fetch).toHaveBeenCalledTimes(calls);
-    if (calls) expect(fetch).toHaveBeenCalledWith(expect.stringMatching(/\/me$/), expect.anything());
+    ["locale mismatch", catalogOwner({ user: { ...catalogOwner().user, locale: "ar" } })],
+    ["no catalog permission", catalogOwner({ permissions: [] })],
+  ] as const)("discards catalog data with %s", async (_name, me) => {
+    setup(me);
+    const element = await open();
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(() => undefined)));
+    renderMe(element, me);
+    expect(screen.queryByText("Slim blue jeans")).not.toBeInTheDocument();
   });
 
   it("falls back to the browser for an unusable server page", async () => {

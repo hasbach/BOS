@@ -58,16 +58,23 @@ describe("server-first product detail", () => {
     expect(clientFetch).toHaveBeenCalledExactlyOnceWith("/api/v1/business", expect.anything());
   });
 
+  it("makes no server requests without a session", async () => {
+    const fetch = setup(owner, undefined, "");
+    const element = await open();
+    expect(fetch).not.toHaveBeenCalled();
+    const html = renderToString(<NextIntlClientProvider locale="en" messages={en}><MeContext.Provider value={owner}>{element}</MeContext.Provider></NextIntlClientProvider>);
+    expect(html).not.toContain(JEANS.name_en);
+  });
+
   it.each([
-    ["no session", owner, "", 0],
-    ["wrong language", arabicOwner, "valid_session", 1],
-    ["missing permission", catalogOwner({ permissions: [] }), "valid_session", 1],
-    ["unusable store scope", catalogOwner({ stores: [{ ...owner.stores[0]!, id: "" }] }), "valid_session", 1],
-  ])("does not ask for product data with %s", async (_name, me, token, count) => {
-    const fetch = setup(me, undefined, token);
-    await open();
-    expect(fetch).toHaveBeenCalledTimes(count);
-    if (count) expect(fetch).toHaveBeenCalledWith(expect.stringMatching(/\/me$/), expect.anything());
+    ["wrong language", arabicOwner],
+    ["missing permission", catalogOwner({ permissions: [] })],
+    ["unusable store scope", catalogOwner({ stores: [{ ...owner.stores[0]!, id: "" }] })],
+  ])("discards product data with %s", async (_name, me) => {
+    setup(me);
+    const element = await open();
+    const html = renderToString(<NextIntlClientProvider locale="en" messages={en}><MeContext.Provider value={me}>{element}</MeContext.Provider></NextIntlClientProvider>);
+    expect(html).not.toContain(JEANS.name_en);
   });
 
   it("does not show a seed from a different catalog scope", async () => {

@@ -2,8 +2,10 @@ import { hasLocale } from "next-intl";
 import { setRequestLocale } from "next-intl/server";
 import { notFound } from "next/navigation";
 
+import { SyncServerMe } from "@/components/SessionGuard";
 import { routing } from "@/i18n/routing";
 import { titleFrom } from "@/lib/metadata";
+import { getServerMe, getServerStaff, getServerStores, toSeed } from "@/lib/serverSession";
 
 import { InvitationDetail } from "./InvitationDetail";
 
@@ -14,5 +16,16 @@ export default async function InvitationPage({ params }: { params: Promise<{ loc
   if (!hasLocale(routing.locales, locale)) notFound();
   setRequestLocale(locale);
 
-  return <InvitationDetail invitationId={invitationId} />;
+  const sessionPromise = getServerMe();
+  const [session, staff, stores] = await Promise.all([
+    sessionPromise,
+    getServerStaff(locale, sessionPromise),
+    getServerStores(locale, sessionPromise),
+  ]);
+  return (
+    <>
+      <SyncServerMe seed={toSeed(session.k === "ready" ? session.me : null)} />
+      <InvitationDetail invitationId={invitationId} initial={toSeed(staff)} initialStores={toSeed(stores)} />
+    </>
+  );
 }

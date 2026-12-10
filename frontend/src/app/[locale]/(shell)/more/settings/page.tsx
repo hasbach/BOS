@@ -2,9 +2,10 @@ import { hasLocale } from "next-intl";
 import { setRequestLocale } from "next-intl/server";
 import { notFound } from "next/navigation";
 
+import { SyncServerMe } from "@/components/SessionGuard";
 import { routing } from "@/i18n/routing";
 import { titleFrom } from "@/lib/metadata";
-import { getServerBusiness, toSeed } from "@/lib/serverSession";
+import { getServerBusiness, getServerMe, toSeed } from "@/lib/serverSession";
 
 import { SettingsForm } from "./SettingsForm";
 
@@ -17,6 +18,12 @@ export default async function SettingsPage({ params }: { params: Promise<{ local
 
   // The saved settings come in the HTML when the server can load them (SC-009); otherwise the screen
   // loads them in the browser as before.
-  const business = await getServerBusiness(locale);
-  return <SettingsForm initial={toSeed(business)} />;
+  const sessionPromise = getServerMe();
+  const [session, business] = await Promise.all([sessionPromise, getServerBusiness(locale, sessionPromise)]);
+  return (
+    <>
+      <SyncServerMe seed={toSeed(session.k === "ready" ? session.me : null)} />
+      <SettingsForm initial={toSeed(business)} />
+    </>
+  );
 }

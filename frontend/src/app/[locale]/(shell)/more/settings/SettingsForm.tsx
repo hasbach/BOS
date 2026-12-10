@@ -7,6 +7,7 @@ import type { FormEvent } from "react";
 import { AppBar } from "@/components/AppBar";
 import { Banner } from "@/components/Banner";
 import type { BannerIcon, BannerTone } from "@/components/Banner";
+import { useBusinessSettingsActions } from "@/components/BusinessSettingsProvider";
 import { Button } from "@/components/Button";
 import { Field } from "@/components/Field";
 import { LinkButton } from "@/components/LinkButton";
@@ -130,6 +131,7 @@ const feeKey = (problem: MoneyProblem) => (problem === "too_large" ? "settings.f
 
 function Form({ initial }: { initial: Business }) {
   const t = useTranslations();
+  const businessSettings = useBusinessSettingsActions();
 
   const [name, setName] = useState(initial.name);
   const [currency, setCurrency] = useState<Currency>(initial.default_currency);
@@ -190,6 +192,7 @@ function Form({ initial }: { initial: Business }) {
       };
       const saved = await api.patch<Business>("/business", body);
       fill(saved);
+      businessSettings.update(saved);
       // Success is shown only now, after the server answered 2xx.
       setNotice({ tone: "ok", icon: "check", text: t("settings.saved") });
     } catch (caught) {

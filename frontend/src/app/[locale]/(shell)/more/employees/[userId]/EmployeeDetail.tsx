@@ -17,9 +17,11 @@ import { Sheet } from "@/components/Sheet";
 import { useStoreChoices } from "@/components/StoresProvider";
 import { api, isApiError } from "@/lib/api";
 import { errorMessage } from "@/lib/errors";
+import type { Seed } from "@/lib/seed";
 import { useMe } from "@/lib/session";
 import { ROLES, forcesAllStores, sortRoles } from "@/lib/staff";
-import type { Role, StaffLink, StaffMember, StaffUpdate } from "@/lib/staff";
+import type { Role, StaffLink, StaffList, StaffMember, StaffUpdate } from "@/lib/staff";
+import type { Store } from "@/lib/stores";
 
 import styles from "../employees.module.css";
 import {
@@ -44,9 +46,17 @@ type Busy = "save" | "deactivate" | "reactivate" | "reset" | null;
 const sameSet = (a: string[], b: string[]) => a.length === b.length && [...a].sort().join("|") === [...b].sort().join("|");
 
 /** Screens 57 to 63: one employee. Roles and stores are saved together; the rules are shown, the server enforces them. */
-export function EmployeeDetail({ userId }: { userId: string }) {
+export function EmployeeDetail({
+  userId,
+  initial,
+  initialStores,
+}: {
+  userId: string;
+  initial?: Seed<StaffList>;
+  initialStores?: Seed<Store[]>;
+}) {
   return (
-    <StaffLoader>
+    <StaffLoader initial={initial} initialStores={initialStores}>
       {(ctx) => {
         const member = ctx.list.members.find((m) => m.user_id === userId);
         return member ? <Detail member={member} ctx={ctx} /> : <NotFoundScreen />;
