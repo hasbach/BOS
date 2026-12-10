@@ -12,7 +12,7 @@ import { resetNavigation } from "../helpers/navigation";
 import { TAB_ORDER, meWith, renderMe } from "../helpers/shell";
 import { ar } from "../utils";
 
-vi.mock("next-intl/server", () => ({ setRequestLocale: vi.fn(), getTranslations: vi.fn() }));
+vi.mock("next-intl/server", () => ({ setRequestLocale: vi.fn(), getTranslations: vi.fn(), getMessages: vi.fn().mockResolvedValue({}) }));
 vi.mock("@/i18n/navigation", async () => (await import("../helpers/navigation")).navigationMock);
 
 beforeEach(() => resetNavigation("/sales"));
