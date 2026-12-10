@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
 
 import { AppBar } from "@/components/AppBar";
@@ -17,6 +17,8 @@ import { errorMessage } from "@/lib/errors";
 import { formatAmount } from "@/lib/money";
 import { listOrders } from "@/lib/orders";
 import type { OrderSummary, SalesStatus } from "@/lib/orders";
+import { useSeed } from "@/lib/seed";
+import type { Seed } from "@/lib/seed";
 
 import styles from "./orders.module.css";
 
@@ -33,30 +35,43 @@ function toneForSales(status: SalesStatus): "ok" | "warn" | "bad" | "neutral" {
   return "warn";
 }
 
-export function OrdersList() {
+export function OrdersList({ seed }: { seed?: Seed<OrderSummary[]> } = {}) {
   const t = useTranslations("orders");
   const tErrors = useTranslations();
   const locale = useLocale();
   const stores = useMeStores();
+  const initialOrders = useSeed(seed);
 
   const [q, setQ] = useState("");
   const [debouncedQ, setDebouncedQ] = useState("");
   const [salesFilter, setSalesFilter] = useState<SalesStatus | "all">("all");
   const [storeFilter, setStoreFilter] = useState("");
-  const [orders, setOrders] = useState<OrderSummary[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [orders, setOrders] = useState<OrderSummary[]>(() => initialOrders ?? []);
+  const [loading, setLoading] = useState(() => initialOrders === undefined);
   const [error, setError] = useState<string | null>(null);
+  const hasInteractedRef = useRef(false);
 
   const [refreshTick, setRefreshTick] = useState(0);
 
   useEffect(() => {
     const trimmed = q.trim();
     if (trimmed === debouncedQ) return;
+    hasInteractedRef.current = true;
     const timer = setTimeout(() => setDebouncedQ(trimmed), SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [q, debouncedQ]);
 
   useEffect(() => {
+    if (
+      initialOrders !== undefined &&
+      !hasInteractedRef.current &&
+      debouncedQ === "" &&
+      salesFilter === "all" &&
+      storeFilter === "" &&
+      refreshTick === 0
+    ) {
+      return;
+    }
     const controller = new AbortController();
     listOrders(
       {
@@ -81,9 +96,10 @@ export function OrdersList() {
     return () => {
       controller.abort();
     };
-  }, [debouncedQ, salesFilter, storeFilter, refreshTick, tErrors]);
+  }, [debouncedQ, salesFilter, storeFilter, refreshTick, tErrors, initialOrders]);
 
   const reload = () => {
+    hasInteractedRef.current = true;
     setLoading(true);
     setError(null);
     setRefreshTick((n) => n + 1);
@@ -106,7 +122,10 @@ export function OrdersList() {
                 key={s}
                 type="button"
                 className={`${styles.pill} ${salesFilter === s ? styles.pillOn : ""}`}
-                onClick={() => setSalesFilter(s)}
+                onClick={() => {
+                  hasInteractedRef.current = true;
+                  setSalesFilter(s);
+                }}
               >
                 {s === "all" ? t("allStatuses") : t(`salesStatus.${s}`)}
               </button>
@@ -118,7 +137,10 @@ export function OrdersList() {
               aria-label={t("allStores")}
               className={styles.select}
               value={storeFilter}
-              onChange={(e) => setStoreFilter(e.target.value)}
+              onChange={(e) => {
+                hasInteractedRef.current = true;
+                setStoreFilter(e.target.value);
+              }}
             >
               <option value="">{t("allStores")}</option>
               {stores.map((st) => (

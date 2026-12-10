@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
 
 import { AppBar } from "@/components/AppBar";
@@ -13,22 +13,34 @@ import { errorMessage } from "@/lib/errors";
 import { getReportSummary, ordersReportCsvUrl } from "@/lib/fulfillment";
 import type { ReportSummary } from "@/lib/fulfillment";
 import { formatAmount } from "@/lib/money";
+import { useSeed } from "@/lib/seed";
+import type { Seed } from "@/lib/seed";
 import type { Currency } from "@/lib/types";
 
 import styles from "../../delivery/delivery.module.css";
 
-export function ReportsView() {
+export function ReportsView({ seed }: { seed?: Seed<ReportSummary> } = {}) {
   const t = useTranslations("reports");
   const tErrors = useTranslations();
   const locale = useLocale();
+  const initialReport = useSeed(seed);
 
-  const [currency, setCurrency] = useState<Currency>("USD");
-  const [data, setData] = useState<ReportSummary | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [currency, setCurrency] = useState<Currency>(() => initialReport?.currency ?? "USD");
+  const [data, setData] = useState<ReportSummary | null>(() => initialReport ?? null);
+  const [loading, setLoading] = useState(() => initialReport === undefined);
   const [error, setError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
+  const hasChangedCurrencyRef = useRef(false);
 
   useEffect(() => {
+    if (
+      initialReport !== undefined &&
+      !hasChangedCurrencyRef.current &&
+      currency === initialReport.currency &&
+      tick === 0
+    ) {
+      return;
+    }
     let active = true;
     getReportSummary({ currency })
       .then((res) => {
@@ -45,7 +57,7 @@ export function ReportsView() {
     return () => {
       active = false;
     };
-  }, [currency, tick, tErrors]);
+  }, [currency, tick, tErrors, initialReport]);
 
   return (
     <Screen>
@@ -59,6 +71,7 @@ export function ReportsView() {
               style={{ width: "auto" }}
               value={currency}
               onChange={(e) => {
+                hasChangedCurrencyRef.current = true;
                 setLoading(true);
                 setCurrency(e.target.value as Currency);
               }}

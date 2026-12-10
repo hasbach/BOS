@@ -23,17 +23,20 @@ import {
   startPicking,
 } from "@/lib/fulfillment";
 import type { PackingQueueItem, Picklist } from "@/lib/fulfillment";
+import { useSeed } from "@/lib/seed";
+import type { Seed } from "@/lib/seed";
 
 import styles from "./packing.module.css";
 
-export function PackingWorkspace() {
+export function PackingWorkspace({ seed }: { seed?: Seed<PackingQueueItem[]> } = {}) {
   const t = useTranslations("packing");
   const tOrders = useTranslations("orders");
   const tErrors = useTranslations();
   const locale = useLocale();
+  const initialQueue = useSeed(seed);
 
-  const [queue, setQueue] = useState<PackingQueueItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [queue, setQueue] = useState<PackingQueueItem[]>(() => initialQueue ?? []);
+  const [loading, setLoading] = useState(() => initialQueue === undefined);
   const [error, setError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
 
@@ -45,6 +48,7 @@ export function PackingWorkspace() {
   const [overrideReason, setOverrideReason] = useState("");
 
   useEffect(() => {
+    if (initialQueue !== undefined && tick === 0) return;
     let mounted = true;
     listPackingQueue()
       .then((items) => {
@@ -61,7 +65,7 @@ export function PackingWorkspace() {
     return () => {
       mounted = false;
     };
-  }, [tick, tErrors]);
+  }, [tick, tErrors, initialQueue]);
 
   const reloadQueue = () => {
     setLoading(true);

@@ -24,19 +24,23 @@ import {
   whatsAppUrl,
 } from "@/lib/orders";
 import type { OrderDetail as OrderDetailType } from "@/lib/orders";
+import { useSeed } from "@/lib/seed";
+import type { Seed } from "@/lib/seed";
 import { useMe } from "@/lib/session";
 
 import styles from "../orders.module.css";
 
-export function OrderDetail({ orderId }: { orderId: string }) {
+export function OrderDetail({ orderId, seed }: { orderId: string; seed?: Seed<OrderDetailType> }) {
   const t = useTranslations("orders");
   const tSales = useTranslations("sales");
   const tErrors = useTranslations();
   const locale = useLocale();
   const me = useMe();
+  const initial = useSeed(seed);
+  const seededOrder = initial && initial.id.toLowerCase() === orderId.toLowerCase() ? initial : null;
 
-  const [order, setOrder] = useState<OrderDetailType | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [order, setOrder] = useState<OrderDetailType | null>(() => seededOrder);
+  const [loading, setLoading] = useState(() => seededOrder === null);
   const [error, setError] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ tone: "info" | "bad"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -49,10 +53,11 @@ export function OrderDetail({ orderId }: { orderId: string }) {
   // Amend form
   const [showAmend, setShowAmend] = useState(false);
   const [amendReason, setAmendReason] = useState("");
-  const [amendAddress, setAmendAddress] = useState("");
-  const [amendFee, setAmendFee] = useState("");
+  const [amendAddress, setAmendAddress] = useState(() => seededOrder?.delivery_address ?? "");
+  const [amendFee, setAmendFee] = useState(() => seededOrder?.delivery_fee ?? "");
 
   useEffect(() => {
+    if (seededOrder !== null && refreshTick === 0) return;
     let active = true;
     getOrder(orderId)
       .then((detail) => {
@@ -71,7 +76,7 @@ export function OrderDetail({ orderId }: { orderId: string }) {
     return () => {
       active = false;
     };
-  }, [orderId, refreshTick, tErrors]);
+  }, [orderId, refreshTick, tErrors, seededOrder]);
 
   const reload = () => {
     setLoading(true);

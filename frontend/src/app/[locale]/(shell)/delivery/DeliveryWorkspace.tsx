@@ -29,6 +29,7 @@ import {
 import type {
   Courier,
   CourierSettlementSummary,
+  DeliveryShipmentsSeed,
   OrderReturn,
   SettlementEntry,
   Shipment,
@@ -36,6 +37,8 @@ import type {
 import { formatAmount } from "@/lib/money";
 import { listOrders } from "@/lib/orders";
 import type { DeliveryStatus, OrderSummary } from "@/lib/orders";
+import { useSeed } from "@/lib/seed";
+import type { Seed } from "@/lib/seed";
 import { useMe } from "@/lib/session";
 import type { Currency } from "@/lib/types";
 
@@ -48,30 +51,31 @@ function isAbortError(err: unknown): boolean {
   return (err instanceof DOMException || err instanceof Error) && err.name === "AbortError";
 }
 
-export function DeliveryWorkspace() {
+export function DeliveryWorkspace({ seed }: { seed?: Seed<DeliveryShipmentsSeed> } = {}) {
   const t = useTranslations("delivery");
   const tOrders = useTranslations("orders");
   const tErrors = useTranslations();
   const locale = useLocale();
   const me = useMe();
+  const initialShipments = useSeed(seed);
 
   const [section, setSection] = useState<Section>("shipments");
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => initialShipments === undefined);
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ tone: "info" | "bad"; text: string } | null>(null);
 
   const loadedRef = useRef({
-    shipments: false,
-    couriers: false,
+    shipments: initialShipments !== undefined,
+    couriers: initialShipments !== undefined,
     settlements: false,
     returns: false,
   });
   const unmountAbortRef = useRef<AbortController | null>(null);
 
   // Data
-  const [readyOrders, setReadyOrders] = useState<OrderSummary[]>([]);
-  const [shipments, setShipments] = useState<Shipment[]>([]);
-  const [couriers, setCouriers] = useState<Courier[]>([]);
+  const [readyOrders, setReadyOrders] = useState<OrderSummary[]>(() => initialShipments?.readyOrders ?? []);
+  const [shipments, setShipments] = useState<Shipment[]>(() => initialShipments?.shipments ?? []);
+  const [couriers, setCouriers] = useState<Courier[]>(() => initialShipments?.couriers ?? []);
   const [summaries, setSummaries] = useState<CourierSettlementSummary[]>([]);
   const [entries, setEntries] = useState<SettlementEntry[]>([]);
   const [returnsList, setReturnsList] = useState<OrderReturn[]>([]);
