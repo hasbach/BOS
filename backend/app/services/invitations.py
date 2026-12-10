@@ -751,13 +751,16 @@ def _create_user(
         if getattr(exc.orig, "sqlstate", None) == "23505":
             raise identifier_unavailable() from None
         raise
-    for store_id in stores:
+    if stores:
         db.execute(
             text(
                 "INSERT INTO user_stores (tenant_id, user_id, store_id) "
                 "VALUES (:tenant_id, :user_id, :store_id)"
             ),
-            {"tenant_id": tenant_id, "user_id": user_id, "store_id": store_id},
+            [
+                {"tenant_id": tenant_id, "user_id": user_id, "store_id": store_id}
+                for store_id in stores
+            ],
         )
     db.execute(
         text(

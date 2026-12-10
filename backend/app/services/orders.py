@@ -203,9 +203,47 @@ def _resolve_lines(
     lines: tuple[LineIn, ...],
     permission: str,
 ) -> list[_ResolvedLine]:
+    if not lines:
+        return []
+
+    store_ids = list({line.owning_store_id for line in lines})
+    existing_stores = set(
+        db.execute(
+            text("SELECT id FROM stores WHERE id = ANY(:ids)"),
+            {"ids": store_ids},
+        ).scalars()
+    )
+
+    variant_ids = list(
+        {
+            line.variant_id
+            for line in lines
+            if not line.is_custom and line.variant_id is not None
+        }
+    )
+    variants_by_id: dict[uuid.UUID, Any] = {}
+    if variant_ids:
+        vrows = db.execute(
+            text(
+                "SELECT v.id, v.product_id, v.inventory_item_id, v.sku, v.price, v.currency, "
+                "v.photo_id, p.name_en, p.name_ar, "
+                "ov1.label AS opt1, ov2.label AS opt2 "
+                "FROM variants v "
+                "JOIN products p ON p.id = v.product_id "
+                "LEFT JOIN option_values ov1 ON ov1.id = v.option1_value_id "
+                "LEFT JOIN option_values ov2 ON ov2.id = v.option2_value_id "
+                "WHERE v.id = ANY(:vids)"
+            ),
+            {"vids": variant_ids},
+        )
+        variants_by_id = {r.id: r for r in vrows}
+
     resolved: list[_ResolvedLine] = []
     for idx, line in enumerate(lines):
-        _check_store(db, access, line.owning_store_id, permission)
+        if line.owning_store_id not in existing_stores:
+            raise NotFound("store", line.owning_store_id)
+        if not access.can_see_store(line.owning_store_id):
+            raise OutOfScope("store", line.owning_store_id, permission)
         if line.is_custom:
             desc = (line.custom_description or "").strip()
             if not desc:
@@ -237,19 +275,7 @@ def _resolve_lines(
         else:
             if line.variant_id is None:
                 raise OrderValidation({f"lines.{idx}.variant_id": "required"})
-            row = db.execute(
-                text(
-                    "SELECT v.id, v.product_id, v.inventory_item_id, v.sku, v.price, v.currency, "
-                    "v.photo_id, p.name_en, p.name_ar, "
-                    "ov1.label AS opt1, ov2.label AS opt2 "
-                    "FROM variants v "
-                    "JOIN products p ON p.id = v.product_id "
-                    "LEFT JOIN option_values ov1 ON ov1.id = v.option1_value_id "
-                    "LEFT JOIN option_values ov2 ON ov2.id = v.option2_value_id "
-                    "WHERE v.id = :vid"
-                ),
-                {"vid": line.variant_id},
-            ).one_or_none()
+            row = variants_by_id.get(line.variant_id)
             if row is None:
                 raise NotFound("variant", line.variant_id)
             parts = [p for p in (row.opt1, row.opt2) if p]
@@ -286,17 +312,19 @@ def _resolve_lines(
 def _insert_lines(
     db: Session, tenant_id: uuid.UUID, order_id: uuid.UUID, lines: list[_ResolvedLine]
 ) -> None:
-    for line in lines:
-        db.execute(
-            text(
-                "INSERT INTO order_lines "
-                "(id, tenant_id, order_id, position, owning_store_id, is_custom, "
-                "product_id, variant_id, inventory_item_id, photo_id, sku, title_en, title_ar, "
-                "variant_label, custom_description, quantity, unit_price, line_total) "
-                "VALUES (:id, :tid, :oid, :pos, :store_id, :is_custom, "
-                ":pid, :vid, :iid, :photo_id, :sku, :title_en, :title_ar, "
-                ":vlabel, :cdesc, :qty, :uprice, :ltotal)"
-            ),
+    if not lines:
+        return
+    db.execute(
+        text(
+            "INSERT INTO order_lines "
+            "(id, tenant_id, order_id, position, owning_store_id, is_custom, "
+            "product_id, variant_id, inventory_item_id, photo_id, sku, title_en, title_ar, "
+            "variant_label, custom_description, quantity, unit_price, line_total) "
+            "VALUES (:id, :tid, :oid, :pos, :store_id, :is_custom, "
+            ":pid, :vid, :iid, :photo_id, :sku, :title_en, :title_ar, "
+            ":vlabel, :cdesc, :qty, :uprice, :ltotal)"
+        ),
+        [
             {
                 "id": uuid.uuid4(),
                 "tid": tenant_id,
@@ -316,11 +344,15 @@ def _insert_lines(
                 "qty": line.quantity,
                 "uprice": line.unit_price,
                 "ltotal": line.line_total,
-            },
-        )
+            }
+            for line in lines
+        ],
+    )
 
 
-def _fetch_detail(db: Session, order_id: uuid.UUID) -> dict[str, Any]:
+def _fetch_detail(
+    db: Session, order_id: uuid.UUID, *, access: Access | None = None
+) -> dict[str, Any]:
     row = db.execute(
         text(
             "SELECT o.*, s.name AS source_store_name "
@@ -345,6 +377,11 @@ def _fetch_detail(db: Session, order_id: uuid.UUID) -> dict[str, Any]:
             {"id": order_id},
         )
     )
+
+    if access is not None and not access.sees_all_stores:
+        visible_stores = {row.source_store_id, *(lr.owning_store_id for lr in line_rows)}
+        if not (visible_stores & access.store_ids):
+            raise OutOfScope("order", order_id, "store.view")
 
     amendment_rows = list(
         db.execute(
@@ -508,19 +545,28 @@ def list_orders(
         params["store_id"] = store_id
 
     sql = (
-        "SELECT o.id, o.order_number, o.customer_id, o.customer_name, o.customer_phone, "  # noqa: S608
+        "WITH page AS ("  # noqa: S608
+        "SELECT o.id, o.order_number, o.customer_id, o.customer_name, o.customer_phone, "
         "o.source_channel, o.source_store_id, s.name AS source_store_name, "
         "o.sales_status, o.fulfillment_status, o.delivery_status, o.payment_status, "
         "o.integration_sync_status, o.currency, o.subtotal, o.delivery_fee, "
-        "o.discount_amount, o.total_cod, o.created_at, o.updated_at, o.confirmed_at, "
-        "(SELECT count(*) FROM order_lines ol WHERE ol.order_id = o.id) AS line_count, "
-        "(SELECT count(DISTINCT st_id) FROM ("
-        "SELECT o.source_store_id AS st_id UNION "
-        "SELECT ol.owning_store_id AS st_id FROM order_lines ol WHERE ol.order_id = o.id"
-        ") sub) AS store_count "
+        "o.discount_amount, o.total_cod, o.created_at, o.updated_at, o.confirmed_at "
         "FROM orders o JOIN stores s ON s.id = o.source_store_id "
         f"WHERE {' AND '.join(where)} "
         "ORDER BY o.created_at DESC, o.id DESC LIMIT :limit"
+        ") "
+        "SELECT p.*, "
+        "coalesce(agg.line_count, 0) AS line_count, "
+        "coalesce(agg.other_store_count, 0) + 1 AS store_count "
+        "FROM page p "
+        "LEFT JOIN LATERAL ("
+        "SELECT count(*) AS line_count, "
+        "count(DISTINCT ol.owning_store_id) FILTER ("
+        "WHERE ol.owning_store_id <> p.source_store_id"
+        ") AS other_store_count "
+        "FROM order_lines ol WHERE ol.order_id = p.id"
+        ") agg ON true "
+        "ORDER BY p.created_at DESC, p.id DESC"
     )
     rows = db.execute(text(sql), params)
     result = []
@@ -557,13 +603,7 @@ def list_orders(
 
 
 def get_order(db: Session, access: Access, order_id: uuid.UUID) -> dict[str, Any]:
-    row = db.execute(
-        text("SELECT id, source_store_id FROM orders WHERE id = :id"), {"id": order_id}
-    ).one_or_none()
-    if row is None:
-        raise NotFound("order", order_id)
-    _check_order_readable(db, access, order_id, row.source_store_id)
-    return _fetch_detail(db, order_id)
+    return _fetch_detail(db, order_id, access=access)
 
 
 def create_draft(

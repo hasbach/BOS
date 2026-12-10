@@ -363,12 +363,14 @@ def get_conversation(db: Session, access: Access, conversation_id: uuid.UUID) ->
     if not access.can_see_store(row.store_id):
         raise OutOfScope("whatsapp_conversation", conversation_id, "chat.view")
 
-    db.execute(
-        text(
-            "UPDATE whatsapp_conversations SET unread_count = 0 WHERE id = :id AND unread_count > 0"
-        ),
-        {"id": conversation_id},
-    )
+    if row.unread_count > 0:
+        db.execute(
+            text(
+                "UPDATE whatsapp_conversations SET unread_count = 0 "
+                "WHERE id = :id AND unread_count > 0"
+            ),
+            {"id": conversation_id},
+        )
     msgs = db.execute(
         text(
             "SELECT m.*, u.name AS sender_name "
@@ -464,7 +466,7 @@ def send_message(
             "wc.coexistence_status, wc.is_active AS conn_active "
             "FROM whatsapp_conversations c "
             "LEFT JOIN whatsapp_connections wc ON wc.store_id = c.store_id "
-            "WHERE c.id = :id FOR UPDATE OF c"
+            "WHERE c.id = :id"
         ),
         {"id": conversation_id},
     ).one_or_none()
@@ -595,47 +597,34 @@ def record_inbound_message(
     except InvalidIdentifier:
         norm_phone = customer_phone.strip()[:32]
 
-    conv = db.execute(
+    conv_id: uuid.UUID = db.execute(
         text(
-            "SELECT id FROM whatsapp_conversations "
-            "WHERE store_id = :sid AND customer_phone = :phone"
+            "INSERT INTO whatsapp_conversations "
+            "(id, tenant_id, store_id, customer_id, customer_phone, customer_name, status, "
+            "last_inbound_at, last_message_at, last_message_preview, unread_count) "
+            "SELECT :id, :tid, :sid, c.id, :phone, coalesce(:name, c.name), 'open', "
+            "now(), now(), :prev, 1 "
+            "FROM (SELECT 1) AS _one "
+            "LEFT JOIN ("
+            "SELECT id, name FROM customers WHERE phone_key = lower(btrim(:phone)) LIMIT 1"
+            ") c ON true "
+            "ON CONFLICT (tenant_id, store_id, customer_phone) DO UPDATE SET "
+            "last_inbound_at = now(), "
+            "last_message_at = now(), "
+            "last_message_preview = EXCLUDED.last_message_preview, "
+            "unread_count = whatsapp_conversations.unread_count + 1, "
+            "status = 'open' "
+            "RETURNING id"
         ),
-        {"sid": store_id, "phone": norm_phone},
-    ).one_or_none()
-
-    if conv is None:
-        cust = db.execute(
-            text("SELECT id, name FROM customers WHERE phone_key = lower(btrim(:phone))"),
-            {"phone": norm_phone},
-        ).one_or_none()
-        conv_id = uuid.uuid4()
-        db.execute(
-            text(
-                "INSERT INTO whatsapp_conversations "
-                "(id, tenant_id, store_id, customer_id, customer_phone, customer_name, status, "
-                "last_inbound_at, last_message_at, last_message_preview, unread_count) "
-                "VALUES (:id, :tid, :sid, :cust_id, :phone, :name, 'open', now(), now(), :prev, 1)"
-            ),
-            {
-                "id": conv_id,
-                "tid": tenant_id,
-                "sid": store_id,
-                "cust_id": cust.id if cust else None,
-                "phone": norm_phone,
-                "name": customer_name or (cust.name if cust else None),
-                "prev": body[:200],
-            },
-        )
-    else:
-        conv_id = conv.id
-        db.execute(
-            text(
-                "UPDATE whatsapp_conversations SET last_inbound_at = now(), "
-                "last_message_at = now(), last_message_preview = :prev, "
-                "unread_count = unread_count + 1, status = 'open' WHERE id = :id"
-            ),
-            {"id": conv_id, "prev": body[:200]},
-        )
+        {
+            "id": uuid.uuid4(),
+            "tid": tenant_id,
+            "sid": store_id,
+            "phone": norm_phone,
+            "name": customer_name or None,
+            "prev": body[:200],
+        },
+    ).scalar_one()
 
     mid = uuid.uuid4()
     db.execute(
@@ -659,6 +648,7 @@ def record_inbound_message(
 def process_webhook_payload(engine: Engine, payload: dict[str, Any]) -> int:
     """Process an official Meta Cloud API webhook payload idempotently across entries."""
     processed = 0
+    conn_cache: dict[str, tuple[uuid.UUID, uuid.UUID] | None] = {}
     for entry in payload.get("entry") or []:
         if not isinstance(entry, dict):
             continue
@@ -673,13 +663,19 @@ def process_webhook_payload(engine: Engine, payload: dict[str, Any]) -> int:
             if not isinstance(phone_number_id, str) or not phone_number_id:
                 continue
 
-            with engine.connect() as conn:
-                found = conn.execute(
-                    text("SELECT tenant_id, store_id FROM whatsapp_lookup_connection(:pnid)"),
-                    {"pnid": phone_number_id},
-                ).one_or_none()
-            if found is None:
+            if phone_number_id not in conn_cache:
+                with engine.connect() as conn:
+                    found = conn.execute(
+                        text("SELECT tenant_id, store_id FROM whatsapp_lookup_connection(:pnid)"),
+                        {"pnid": phone_number_id},
+                    ).one_or_none()
+                conn_cache[phone_number_id] = (
+                    (found.tenant_id, found.store_id) if found is not None else None
+                )
+            cached = conn_cache[phone_number_id]
+            if cached is None:
                 continue
+            tenant_id, store_id = cached
 
             contacts = {
                 c.get("wa_id"): (c.get("profile") or {}).get("name")
@@ -687,7 +683,7 @@ def process_webhook_payload(engine: Engine, payload: dict[str, Any]) -> int:
                 if isinstance(c, dict)
             }
 
-            with tenant_transaction(engine, found.tenant_id) as db:
+            with tenant_transaction(engine, tenant_id) as db:
                 for msg in value.get("messages") or []:
                     if not isinstance(msg, dict):
                         continue
@@ -701,8 +697,8 @@ def process_webhook_payload(engine: Engine, payload: dict[str, Any]) -> int:
                     if sender:
                         record_inbound_message(
                             db,
-                            tenant_id=found.tenant_id,
-                            store_id=found.store_id,
+                            tenant_id=tenant_id,
+                            store_id=store_id,
                             customer_phone=f"+{sender.lstrip('+')}",
                             customer_name=contacts.get(sender),
                             body=body,
@@ -710,6 +706,7 @@ def process_webhook_payload(engine: Engine, payload: dict[str, Any]) -> int:
                         )
                         processed += 1
 
+                status_by_ext: dict[str, str] = {}
                 for st in value.get("statuses") or []:
                     if not isinstance(st, dict):
                         continue
@@ -721,11 +718,19 @@ def process_webhook_payload(engine: Engine, payload: dict[str, Any]) -> int:
                         "read",
                         "failed",
                     ):
-                        db.execute(
-                            text(
-                                "UPDATE whatsapp_messages SET delivery_status = :st "
-                                "WHERE external_message_id = :ext"
-                            ),
-                            {"st": status, "ext": ext_id},
-                        )
+                        status_by_ext[ext_id] = status
+                if status_by_ext:
+                    db.execute(
+                        text(
+                            "UPDATE whatsapp_messages AS m "
+                            "SET delivery_status = v.st "
+                            "FROM unnest(CAST(:exts AS text[]), CAST(:sts AS text[])) "
+                            "AS v(ext, st) "
+                            "WHERE m.external_message_id = v.ext"
+                        ),
+                        {
+                            "exts": list(status_by_ext.keys()),
+                            "sts": list(status_by_ext.values()),
+                        },
+                    )
     return processed

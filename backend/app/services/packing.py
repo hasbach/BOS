@@ -24,12 +24,12 @@ class Actor:
     ip: str | None
 
 
-def list_queue(db: Session, access: Access) -> list[dict[str, Any]]:
+def list_queue(db: Session, access: Access, *, limit: int = 200) -> list[dict[str, Any]]:
     where = [
         "o.sales_status = 'confirmed'",
         "o.fulfillment_status IN ('pending_pick', 'picking', 'exception')",
     ]
-    params: dict[str, Any] = {}
+    params: dict[str, Any] = {"limit": limit}
     if not access.sees_all_stores:
         allowed = list(access.store_ids)
         if not allowed:
@@ -43,19 +43,29 @@ def list_queue(db: Session, access: Access) -> list[dict[str, Any]]:
         params["allowed"] = allowed
 
     sql = (
-        "SELECT o.id, o.order_number, o.customer_name, o.customer_phone, "  # noqa: S608
+        "WITH page AS ("  # noqa: S608
+        "SELECT o.id, o.order_number, o.customer_name, o.customer_phone, "
         "o.source_store_id, s.name AS source_store_name, o.fulfillment_status, "
-        "o.confirmed_at, pt.exception_note, "
-        "(SELECT count(*) FROM order_lines ol WHERE ol.order_id = o.id) AS line_count, "
-        "(SELECT coalesce(sum(ol.quantity), 0) FROM order_lines ol "
-        "WHERE ol.order_id = o.id) AS total_units, "
-        "(SELECT count(DISTINCT ol.owning_store_id) FROM order_lines ol "
-        "WHERE ol.order_id = o.id) AS store_count "
+        "o.confirmed_at, o.created_at, pt.exception_note "
         "FROM orders o "
         "JOIN stores s ON s.id = o.source_store_id "
         "LEFT JOIN pick_tasks pt ON pt.order_id = o.id "
         f"WHERE {' AND '.join(where)} "
-        "ORDER BY o.confirmed_at ASC NULLS LAST, o.created_at ASC"
+        "ORDER BY o.confirmed_at ASC NULLS LAST, o.created_at ASC "
+        "LIMIT :limit"
+        ") "
+        "SELECT p.*, "
+        "coalesce(agg.line_count, 0) AS line_count, "
+        "coalesce(agg.total_units, 0) AS total_units, "
+        "coalesce(agg.store_count, 0) AS store_count "
+        "FROM page p "
+        "LEFT JOIN LATERAL ("
+        "SELECT count(*) AS line_count, "
+        "coalesce(sum(ol.quantity), 0) AS total_units, "
+        "count(DISTINCT ol.owning_store_id) AS store_count "
+        "FROM order_lines ol WHERE ol.order_id = p.id"
+        ") agg ON true "
+        "ORDER BY p.confirmed_at ASC NULLS LAST, p.created_at ASC"
     )
     rows = db.execute(text(sql), params)
     return [
@@ -93,32 +103,17 @@ def _ensure_pick_task(
             {"id": task_id, "tid": tenant_id, "oid": order_id, "uid": user_id},
         )
     # Amendments replace order lines and cascade-delete their checklist rows.
-    order_lines = db.execute(
+    db.execute(
         text(
-            "SELECT ol.id, ol.quantity FROM order_lines ol "
-            "WHERE ol.order_id = :oid AND NOT EXISTS ("
-            "SELECT 1 FROM pick_task_lines ptl "
-            "WHERE ptl.pick_task_id = :ptid AND ptl.order_line_id = ol.id) "
-            "ORDER BY ol.position"
+            "INSERT INTO pick_task_lines "
+            "(id, tenant_id, pick_task_id, order_line_id, required_quantity, picked_quantity) "
+            "SELECT gen_random_uuid(), :tid, :ptid, ol.id, ol.quantity, 0 "
+            "FROM order_lines ol "
+            "WHERE ol.order_id = :oid "
+            "ON CONFLICT (pick_task_id, order_line_id) DO NOTHING"
         ),
-        {"oid": order_id, "ptid": task_id},
+        {"tid": tenant_id, "ptid": task_id, "oid": order_id},
     )
-    for ol in order_lines:
-        db.execute(
-            text(
-                "INSERT INTO pick_task_lines "
-                "(id, tenant_id, pick_task_id, order_line_id, required_quantity, picked_quantity) "
-                "VALUES (:id, :tid, :ptid, :olid, :req, 0) "
-                "ON CONFLICT (pick_task_id, order_line_id) DO NOTHING"
-            ),
-            {
-                "id": uuid.uuid4(),
-                "tid": tenant_id,
-                "ptid": task_id,
-                "olid": ol.id,
-                "req": ol.quantity,
-            },
-        )
     return task_id
 
 
@@ -150,7 +145,13 @@ def _build_picklist_lines_query(
     return sql, {"oid": order_id}
 
 
-def get_picklist(db: Session, access: Access, order_id: uuid.UUID) -> dict[str, Any]:
+def get_picklist(
+    db: Session,
+    access: Access,
+    order_id: uuid.UUID,
+    *,
+    verified_readable: bool = False,
+) -> dict[str, Any]:
     order = db.execute(
         text(
             "SELECT o.id, o.order_number, o.customer_name, o.customer_phone, "
@@ -166,10 +167,11 @@ def get_picklist(db: Session, access: Access, order_id: uuid.UUID) -> dict[str, 
     ).one_or_none()
     if order is None:
         raise NotFound("order", order_id)
-    try:
-        _check_order_readable(db, access, order_id, order.source_store_id)
-    except OutOfScope:
-        raise OutOfScope("order", order_id, "packing.work") from None
+    if not verified_readable:
+        try:
+            _check_order_readable(db, access, order_id, order.source_store_id)
+        except OutOfScope:
+            raise OutOfScope("order", order_id, "packing.work") from None
 
     lines_sql, lines_params = _build_picklist_lines_query(order_id, order.task_id)
     lines = db.execute(text(lines_sql), lines_params)
@@ -256,7 +258,7 @@ def start_picking(db: Session, access: Access, actor: Actor, order_id: uuid.UUID
         data={"order_number": order.order_number},
         ip=actor.ip,
     )
-    return get_picklist(db, access, order_id)
+    return get_picklist(db, access, order_id, verified_readable=True)
 
 
 def check_line(
@@ -286,7 +288,7 @@ def check_line(
         ),
         {"oid": order_id},
     )
-    return get_picklist(db, access, order_id)
+    return get_picklist(db, access, order_id, verified_readable=True)
 
 
 def flag_exception(
@@ -318,7 +320,7 @@ def flag_exception(
         data={"order_number": order.order_number, "note": note},
         ip=actor.ip,
     )
-    return get_picklist(db, access, order_id)
+    return get_picklist(db, access, order_id, verified_readable=True)
 
 
 def mark_packed(
@@ -364,4 +366,4 @@ def mark_packed(
         data={"order_number": order.order_number, "override_reason": override_reason},
         ip=actor.ip,
     )
-    return get_picklist(db, access, order_id)
+    return get_picklist(db, access, order_id, verified_readable=True)

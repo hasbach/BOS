@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
@@ -509,14 +510,13 @@ def update_shipment_status(
     return _fetch_shipment(db, shipment_id)
 
 
-def export_manifest_csv(
+def iter_manifest_csv(
     db: Session,
     access: Access,
     *,
     courier_id: uuid.UUID | None = None,
     status: str | None = "with_courier",
-) -> str:
-    items = list_shipments(db, access, courier_id=courier_id, status=status)
+) -> Iterator[str]:
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(
@@ -533,22 +533,70 @@ def export_manifest_csv(
             "status",
         ]
     )
-    for item in items:
+    yield buf.getvalue()
+    buf.seek(0)
+    buf.truncate(0)
+
+    where = ["true"]
+    params: dict[str, Any] = {}
+    if not access.sees_all_stores:
+        allowed = list(access.store_ids)
+        if not allowed:
+            return
+        where.append(
+            "(o.source_store_id = ANY(:allowed) OR EXISTS ("
+            "SELECT 1 FROM order_lines ol "
+            "WHERE ol.order_id = o.id AND ol.owning_store_id = ANY(:allowed)"
+            "))"
+        )
+        params["allowed"] = allowed
+    if courier_id is not None:
+        where.append("sh.courier_id = :cid")
+        params["cid"] = courier_id
+    if status:
+        where.append("sh.status = :status")
+        params["status"] = status
+
+    sql = (
+        "SELECT sh.tracking_ref, sh.cod_amount, sh.currency, sh.status, "  # noqa: S608
+        "o.order_number, o.customer_name, o.customer_phone, "
+        "o.delivery_address, o.delivery_area, c.name AS courier_name "
+        "FROM shipments sh "
+        "JOIN orders o ON o.id = sh.order_id "
+        "JOIN couriers c ON c.id = sh.courier_id "
+        f"WHERE {' AND '.join(where)} "
+        "ORDER BY sh.dispatched_at DESC"
+    )
+    rows = db.execute(text(sql).execution_options(yield_per=500), params)
+    for r in rows:
+        cur = str(r.currency)
         writer.writerow(
             [
-                item["order_number"],
-                item["courier_name"],
-                item["tracking_ref"] or "",
-                item["customer_name"] or "",
-                item["customer_phone"] or "",
-                item["delivery_address"] or "",
-                item["delivery_area"] or "",
-                item["cod_amount"],
-                item["currency"],
-                item["status"],
+                r.order_number,
+                r.courier_name,
+                r.tracking_ref or "",
+                r.customer_name or "",
+                r.customer_phone or "",
+                r.delivery_address or "",
+                r.delivery_area or "",
+                fmt_money(Decimal(r.cod_amount), cur),
+                cur,
+                r.status,
             ]
         )
-    return buf.getvalue()
+        yield buf.getvalue()
+        buf.seek(0)
+        buf.truncate(0)
+
+
+def export_manifest_csv(
+    db: Session,
+    access: Access,
+    *,
+    courier_id: uuid.UUID | None = None,
+    status: str | None = "with_courier",
+) -> str:
+    return "".join(iter_manifest_csv(db, access, courier_id=courier_id, status=status))
 
 
 # ---- COD Settlements ----------------------------------------------------------------------------
@@ -592,6 +640,38 @@ def settlement_summary(db: Session, *, currency: str = "USD") -> list[dict[str, 
     return out
 
 
+def _settlement_entry_dict(r: Any) -> dict[str, Any]:
+    return {
+        "id": str(r.id),
+        "courier_id": str(r.courier_id),
+        "courier_name": r.courier_name,
+        "order_id": str(r.order_id) if r.order_id else None,
+        "kind": r.kind,
+        "amount": fmt_money(Decimal(r.amount), str(r.currency)),
+        "currency": str(r.currency),
+        "reference": r.reference,
+        "note": r.note,
+        "actor_name": r.actor_name,
+        "created_at": r.created_at.isoformat(),
+    }
+
+
+def get_settlement_entry(db: Session, entry_id: uuid.UUID) -> dict[str, Any] | None:
+    row = db.execute(
+        text(
+            "SELECT se.*, c.name AS courier_name, u.name AS actor_name "
+            "FROM settlement_entries se "
+            "JOIN couriers c ON c.id = se.courier_id "
+            "JOIN users u ON u.id = se.actor_user_id "
+            "WHERE se.id = :id"
+        ),
+        {"id": entry_id},
+    ).one_or_none()
+    if row is None:
+        return None
+    return _settlement_entry_dict(row)
+
+
 def list_settlement_entries(
     db: Session, *, courier_id: uuid.UUID | None = None, limit: int = 50
 ) -> list[dict[str, Any]]:
@@ -610,22 +690,7 @@ def list_settlement_entries(
         ),
         params,
     )
-    return [
-        {
-            "id": str(r.id),
-            "courier_id": str(r.courier_id),
-            "courier_name": r.courier_name,
-            "order_id": str(r.order_id) if r.order_id else None,
-            "kind": r.kind,
-            "amount": fmt_money(Decimal(r.amount), str(r.currency)),
-            "currency": str(r.currency),
-            "reference": r.reference,
-            "note": r.note,
-            "actor_name": r.actor_name,
-            "created_at": r.created_at.isoformat(),
-        }
-        for r in rows
-    ]
+    return [_settlement_entry_dict(r) for r in rows]
 
 
 def record_settlement(
@@ -804,37 +869,46 @@ def inspect_return(
         if tracked_lines:
             item_ids = [r.inventory_item_id for r in tracked_lines]
             locked = inventory.lock_balances(db, item_ids)
-            for tl in tracked_lines:
-                bal = locked[tl.inventory_item_id]
-                new_on_hand: int = db.execute(
-                    text(
-                        "UPDATE stock_balances SET on_hand = on_hand + :qty, "
-                        "version = version + 1, updated_at = now() "
-                        "WHERE warehouse_id = :wh AND inventory_item_id = :item RETURNING on_hand"
-                    ),
-                    {"qty": tl.qty, "wh": bal.warehouse_id, "item": tl.inventory_item_id},
-                ).scalar_one()
-                db.execute(
-                    inventory.INSERT_MOVEMENT,
+            wh_ids = [locked[tl.inventory_item_id].warehouse_id for tl in tracked_lines]
+            qtys = [int(tl.qty) for tl in tracked_lines]
+            updated_rows = db.execute(
+                text(
+                    "UPDATE stock_balances AS sb "
+                    "SET on_hand = sb.on_hand + v.qty, version = sb.version + 1, "
+                    "updated_at = now() "
+                    "FROM unnest("
+                    "CAST(:whs AS uuid[]), CAST(:items AS uuid[]), CAST(:qtys AS integer[])"
+                    ") AS v(wh, item, qty) "
+                    "WHERE sb.warehouse_id = v.wh AND sb.inventory_item_id = v.item "
+                    "RETURNING sb.inventory_item_id, sb.on_hand"
+                ),
+                {"whs": wh_ids, "items": item_ids, "qtys": qtys},
+            )
+            new_on_hand_by_item = {r.inventory_item_id: int(r.on_hand) for r in updated_rows}
+            note_text = f"Restocked from return {ret.order_number}: {notes or 'inspected OK'}"
+            req_key = f"return:{return_id}:restock"
+            db.execute(
+                inventory.INSERT_MOVEMENT,
+                [
                     {
                         "id": uuid.uuid4(),
                         "tenant_id": actor.tenant_id,
-                        "warehouse": bal.warehouse_id,
+                        "warehouse": locked[tl.inventory_item_id].warehouse_id,
                         "item": tl.inventory_item_id,
-                        "quantity": tl.qty,
+                        "quantity": int(tl.qty),
                         "reason": "received",
                         "counted": None,
-                        "after": new_on_hand,
+                        "after": new_on_hand_by_item[tl.inventory_item_id],
                         "allocation_id": None,
                         "source": "manual",
                         "actor_type": "user",
                         "actor_id": actor.user_id,
-                        "note": (
-                            f"Restocked from return {ret.order_number}: {notes or 'inspected OK'}"
-                        ),
-                        "request_key": f"return:{return_id}:restock",
-                    },
-                )
+                        "note": note_text,
+                        "request_key": req_key,
+                    }
+                    for tl in tracked_lines
+                ],
+            )
 
     db.execute(
         text(

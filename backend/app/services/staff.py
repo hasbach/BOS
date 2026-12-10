@@ -133,12 +133,6 @@ def _store_ids_of(db: Session, user_id: uuid.UUID) -> list[uuid.UUID]:
 
 def staff_list(db: Session) -> dict[str, Any]:
     """Every user of the business, and its employee invitations still pending or expired."""
-    db.execute(  # lazy expiry, so the list tells the truth
-        text(
-            "UPDATE invitations SET status = 'expired' "
-            "WHERE status = 'pending' AND expires_at <= now()"
-        )
-    )
     users = db.execute(
         text(f"SELECT {_MEMBER_COLUMNS} FROM users ORDER BY created_at, name, id")  # noqa: S608
     ).all()
@@ -152,7 +146,12 @@ def staff_list(db: Session) -> dict[str, Any]:
         stores.setdefault(user_id, []).append(store_id)
     pending = db.execute(
         text(
-            f"SELECT {_INVITATION_COLUMNS} FROM invitations "  # noqa: S608
+            "SELECT id, invitee_name, invitee_phone_e164, invitee_email, roles, all_stores, "
+            "store_ids, "
+            "CASE WHEN status = 'pending' AND expires_at <= now() THEN 'expired' "
+            "ELSE status END AS status, "
+            "expires_at "
+            "FROM invitations "
             "WHERE kind = 'employee' AND status IN ('pending', 'expired') "
             "ORDER BY created_at, id"
         )
@@ -329,13 +328,16 @@ def update_member(
     stores_changed = (all_stores, stores) != (current.all_stores, before_stores)
     if stores_changed:
         db.execute(text("DELETE FROM user_stores WHERE user_id = :id"), {"id": user_id})
-        for store_id in stores:
+        if stores:
             db.execute(
                 text(
                     "INSERT INTO user_stores (tenant_id, user_id, store_id) "
                     "VALUES (:tenant_id, :user_id, :store_id)"
                 ),
-                {"tenant_id": actor.tenant_id, "user_id": user_id, "store_id": store_id},
+                [
+                    {"tenant_id": actor.tenant_id, "user_id": user_id, "store_id": store_id}
+                    for store_id in stores
+                ],
             )
 
     def record(event: str, data: dict[str, Any]) -> None:
