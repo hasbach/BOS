@@ -37,6 +37,8 @@ import type {
   OrderSummary,
   SourceChannel,
 } from "@/lib/orders";
+import { useSeed } from "@/lib/seed";
+import type { Seed } from "@/lib/seed";
 import type { Currency } from "@/lib/types";
 
 import styles from "./sales.module.css";
@@ -62,17 +64,18 @@ function isAbortError(err: unknown): boolean {
   return (err instanceof DOMException || err instanceof Error) && err.name === "AbortError";
 }
 
-export function SalesWorkspace({ top }: { top?: ReactNode }) {
+export function SalesWorkspace({ top, seed }: { top?: ReactNode; seed?: Seed<OrderSummary[]> } = {}) {
   const t = useTranslations("sales");
   const tChat = useTranslations("chat");
   const tErrors = useTranslations();
   const locale = useLocale();
   const stores = useMeStores();
+  const initialDrafts = useSeed(seed);
 
   const defaultStoreId = stores[0]?.id ?? "";
   const defaultCurrency: Currency = "USD";
 
-  const [drafts, setDrafts] = useState<OrderSummary[]>([]);
+  const [drafts, setDrafts] = useState<OrderSummary[]>(() => initialDrafts ?? []);
   const [activeOrder, setActiveOrder] = useState<OrderDetail | null>(null);
   const [sourceStoreId, setSourceStoreId] = useState(() =>
     typeof window !== "undefined"
@@ -166,6 +169,7 @@ export function SalesWorkspace({ top }: { top?: ReactNode }) {
   }, [cancelCustomerSearch, cancelProductSearch]);
 
   useEffect(() => {
+    if (initialDrafts !== undefined && draftsTick === 0) return;
     const controller = new AbortController();
     listOrders({ sales_status: "draft", limit: 20 }, controller.signal)
       .then((list) => {
@@ -177,7 +181,7 @@ export function SalesWorkspace({ top }: { top?: ReactNode }) {
     return () => {
       controller.abort();
     };
-  }, [draftsTick]);
+  }, [draftsTick, initialDrafts]);
 
   const reloadDrafts = () => setDraftsTick((n) => n + 1);
 

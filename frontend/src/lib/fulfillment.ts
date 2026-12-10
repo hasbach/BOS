@@ -1,8 +1,14 @@
 // Packing, Delivery, Couriers, COD Settlements, Returns & Reports API client (M3).
 
 import { API_BASE, api } from "./api";
-import type { DeliveryStatus, FulfillmentStatus, PaymentStatus } from "./orders";
+import type { DeliveryStatus, FulfillmentStatus, OrderSummary, PaymentStatus } from "./orders";
 import type { Currency } from "./types";
+
+export interface DeliveryShipmentsSeed {
+  readyOrders: OrderSummary[];
+  shipments: Shipment[];
+  couriers: Courier[];
+}
 
 export interface PackingQueueItem {
   order_id: string;

@@ -5,6 +5,7 @@ import { notFound } from "next/navigation";
 import { routing } from "@/i18n/routing";
 import { titleFrom } from "@/lib/metadata";
 import { getServerLowStockShortcut } from "@/lib/serverLowStock";
+import { getServerSalesDrafts } from "@/lib/serverOperationalScreens";
 import { getServerMe, toSeed } from "@/lib/serverSession";
 
 import { LowStockRow } from "./LowStockRow";
@@ -20,10 +21,17 @@ export default async function Page({ params }: { params: Promise<{ locale: strin
 
   // Owners and managers start here; the low-stock row is theirs only (screen 157).
   const sessionPromise = getServerMe();
-  const [session, seed] = await Promise.all([sessionPromise, getServerLowStockShortcut(locale, sessionPromise)]);
+  const [session, lowStockSeed, drafts] = await Promise.all([
+    sessionPromise,
+    getServerLowStockShortcut(locale, sessionPromise),
+    getServerSalesDrafts(locale, sessionPromise),
+  ]);
   return (
     <TabGuard tab="sales" serverMe={toSeed(session.k === "ready" ? session.me : null)}>
-      <SalesWorkspace top={<LowStockRow key={seed?.id ?? crypto.randomUUID()} seed={seed} />} />
+      <SalesWorkspace
+        top={<LowStockRow key={lowStockSeed?.id ?? crypto.randomUUID()} seed={lowStockSeed} />}
+        seed={toSeed(drafts)}
+      />
     </TabGuard>
   );
 }

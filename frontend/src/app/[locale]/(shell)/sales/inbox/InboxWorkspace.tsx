@@ -31,6 +31,8 @@ import type {
 } from "@/lib/chat";
 import { errorMessage } from "@/lib/errors";
 import { whatsAppUrl } from "@/lib/orders";
+import { useSeed } from "@/lib/seed";
+import type { Seed } from "@/lib/seed";
 import { useMe } from "@/lib/session";
 
 import styles from "./inbox.module.css";
@@ -42,16 +44,17 @@ function isAbortError(err: unknown): boolean {
   return (err instanceof DOMException || err instanceof Error) && err.name === "AbortError";
 }
 
-export function InboxWorkspace() {
+export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSummary[]> } = {}) {
   const t = useTranslations("chat");
   const tSales = useTranslations("sales");
   const tErrors = useTranslations();
   const me = useMe();
   const stores = useMeStores();
+  const initialConversations = useSeed(seed);
 
   const canManage = me.permissions.includes("store.manage");
   const [tab, setTab] = useState<Tab>("conversations");
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => initialConversations === undefined);
   const [connectionsLoading, setConnectionsLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ tone: "info" | "bad" | "warn"; text: string } | null>(null);
@@ -59,7 +62,7 @@ export function InboxWorkspace() {
   const connectionsLoadedRef = useRef(false);
   const unmountAbortRef = useRef<AbortController | null>(null);
 
-  const [conversations, setConversations] = useState<WhatsAppConversationSummary[]>([]);
+  const [conversations, setConversations] = useState<WhatsAppConversationSummary[]>(() => initialConversations ?? []);
   const [connections, setConnections] = useState<WhatsAppConnection[]>([]);
   const [active, setActive] = useState<WhatsAppConversationDetail | null>(null);
 
@@ -94,6 +97,7 @@ export function InboxWorkspace() {
   }, []);
 
   useEffect(() => {
+    if (initialConversations !== undefined) return;
     const controller = new AbortController();
     listConversations(undefined, controller.signal)
       .then((convs) => {
@@ -109,7 +113,7 @@ export function InboxWorkspace() {
     return () => {
       controller.abort();
     };
-  }, [tErrors]);
+  }, [tErrors, initialConversations]);
 
   useEffect(() => {
     if (!canManage || tab !== "connections" || connectionsLoadedRef.current) return;
