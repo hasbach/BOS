@@ -217,52 +217,74 @@ def test_new_sku_after_preview_is_reported_without_import(
 def test_mid_confirm_failure_rolls_back_every_write(
     merchant: FlaskClient, owner_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from app.services import catalog
+    from app.services import inventory
 
     batch = upload(merchant).json
-    real = catalog.create_product
+    real = inventory.create_items_bulk
+    written: list[tuple[int, int]] = []
 
-    def break_after_second(*args: Any, **kwargs: Any) -> Any:
-        saved = real(*args, **kwargs)
-        if args[2].code == "B":
-            raise RuntimeError("simulated write failure")
-        return saved
+    def break_after_stock(db: Session, **kwargs: Any) -> Any:
+        real(db, **kwargs)
+        # Recorded here and asserted below: failing here would only look like the expected 500.
+        written.append(
+            (
+                db.execute(text("SELECT count(*) FROM products")).scalar_one(),
+                db.execute(text("SELECT count(*) FROM stock_movements")).scalar_one(),
+            )
+        )
+        raise RuntimeError("simulated write failure")
 
-    monkeypatch.setattr(catalog, "create_product", break_after_second)
+    monkeypatch.setattr(inventory, "create_items_bulk", break_after_stock)
     assert confirm(merchant, batch["id"]).status_code == 500
+    assert written == [(2, 1)]
     assert not owner_rows(owner_engine, "SELECT id FROM products")
     assert not owner_rows(owner_engine, "SELECT id FROM stock_movements")
     assert merchant.get(f"{BASE}/{batch['id']}").json == batch
 
 
-@pytest.mark.parametrize("after_plan", [False, True])
+@pytest.mark.parametrize("point", ["before_writes", "before_variants"])
 def test_late_sku_race_rolls_back_prior_products_and_returns_row_error(
     merchant: FlaskClient,
     owner_engine: Engine,
     fresh_tenants: TwoTenants,
     monkeypatch: pytest.MonkeyPatch,
-    after_plan: bool,
+    point: str,
 ) -> None:
-    from app.services import catalog
+    from app.services import catalog_import, inventory
 
     batch = upload(merchant).json
     a = fresh_tenants.a
-    name = "_write" if after_plan else "create_product"
-    real = getattr(catalog, name)
+    fired: list[str] = []
 
-    def race(*args: Any, **kwargs: Any) -> Any:
-        data = args[3 if after_plan else 2]
-        if data.code == "B":
-            with owner_engine.begin() as conn:
-                other = insert_product(conn, a.tenant_id, a.user_id, code="OTHER")
-                conn.execute(
-                    text("UPDATE variants SET sku = 'SKU-B' WHERE product_id = :id"),
-                    {"id": other.product_id},
-                )
-        return real(*args, **kwargs)
+    def race() -> None:
+        with owner_engine.begin() as conn:
+            other = insert_product(conn, a.tenant_id, a.user_id, code="OTHER")
+            conn.execute(
+                text("UPDATE variants SET sku = 'SKU-B' WHERE product_id = :id"),
+                {"id": other.product_id},
+            )
+        fired.append(point)
 
-    monkeypatch.setattr(catalog, name, race)
+    if point == "before_writes":
+        real_insert = catalog_import._bulk_insert
+
+        def race_then_insert(*args: Any, **kwargs: Any) -> Any:
+            race()
+            return real_insert(*args, **kwargs)
+
+        monkeypatch.setattr(catalog_import, "_bulk_insert", race_then_insert)
+    else:
+        real_items = inventory.create_items_bulk
+
+        def items_then_race(*args: Any, **kwargs: Any) -> Any:
+            item_ids = real_items(*args, **kwargs)
+            race()
+            return item_ids
+
+        monkeypatch.setattr(inventory, "create_items_bulk", items_then_race)
+
     response = confirm(merchant, batch["id"])
+    assert fired == [point]
     assert response.status_code == 409, response.get_data(as_text=True)
     assert response.json["error"]["code"] == "import_conflict"
     assert response.json["error"]["errors"] == [{"row": 3, "column": "sku", "code": "sku_in_use"}]
