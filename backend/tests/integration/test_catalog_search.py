@@ -18,7 +18,14 @@ from sqlalchemy import Engine, event
 
 from app.config import Config
 from app.core.db import engine_of
-from tests.dbsupport import CatalogProduct, TwoTenants, World, insert_allocation, insert_product
+from tests.dbsupport import (
+    CatalogProduct,
+    TwoTenants,
+    World,
+    insert_allocation,
+    insert_product,
+    record_plans,
+)
 from tests.integration.catalog_support import PRODUCTS
 from tests.integration.us1_support import (
     app_for,
@@ -442,54 +449,44 @@ def test_twenty_per_page_with_a_stable_cursor_while_products_are_added(
 # ---- plans (T107, SC-006) ------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("prepared", [False, True], ids=["as_configured", "if_prepared"])
 def test_search_is_planned_for_the_current_business_every_time(
     app: Flask,
     user_client: UserClient,
     owner_engine: Engine,
     worlds: TwoTenants,
     catalog: Catalog,
+    prepared: bool,
 ) -> None:
-    """psycopg prepares a statement after five runs on one connection; PostgreSQL may then
-    reuse a generic plan. Row-level security reads the business when a plan is made, so a
-    generic plan made for a small business turned a large one's search into a nested loop
-    (about 2.5 s in the T107 browser runs). The application's connections plan every
-    statement for the current business (``app.core.db``), so results stay the same and no
-    generic plan is ever used. The app here is built by ``create_app``, so its engine has
-    the real connection options."""
+    """Row-level security reads the business when a plan is made, so a generic plan made for
+    a small business turned a large one's search into a nested loop (about 2.5 s in the
+    T107 browser runs). The application's connections (``app.core.db``) guard against that
+    twice: they never prepare statements, and they set ``plan_cache_mode`` so that every
+    plan is made for the current business. ``as_configured`` checks both on the engine
+    ``create_app`` built. ``if_prepared`` lets psycopg prepare after five runs again, to
+    show the plan mode alone still protects each business if prepares are re-enabled."""
     b = worlds.b
     large_first = _denim(owner_engine, b, 3)
     small = user_client(worlds.a.user_id, worlds.a.tenant_id)
     large = user_client(b.user_id, b.tenant_id)
-    plans: list[tuple[int, int]] = []
-    modes: list[str] = []
-
-    def inspect(_conn: Any, cursor: Any, statement: str, *_: Any) -> None:
-        if statement.startswith("WITH product_stock"):
-            plans.extend(
-                cursor.connection.execute(
-                    "SELECT generic_plans, custom_plans FROM pg_prepared_statements "
-                    "WHERE statement LIKE 'WITH product_stock%'"
-                ).fetchall()
-            )
-            modes.append(
-                cursor.connection.execute("SELECT current_setting('plan_cache_mode')").fetchone()[0]
-            )
-
-    engine = engine_of(app)
-    event.listen(engine, "after_cursor_execute", inspect)
-    try:
+    with record_plans(engine_of(app), "WITH product_stock", prepared=prepared) as record:
         for _ in range(12):
             assert _codes(ok(_search(small, q="jeans"))) == ["JN-SLIM"]
             assert _codes(ok(_search(large, q="جينز الأداء"))) == large_first
             assert _codes(ok(_search(large, q="Performance Denim"))) == large_first
-    finally:
-        event.remove(engine, "after_cursor_execute", inspect)
 
-    # Prepared and run more than five times (when PostgreSQL may switch to a generic plan),
-    # yet planned for the current business every time.
-    assert max(generic + custom for generic, custom in plans) > 5
-    assert all(generic == 0 for generic, _ in plans)
-    assert modes and set(modes) == {"force_custom_plan"}
+    plans, modes = record.plans, record.modes
+    if prepared:
+        # Prepared and run more than five times (when PostgreSQL may switch to a generic plan),
+        # yet planned for the current business every time.
+        assert max(generic + custom for generic, custom in plans) > 5
+        assert all(generic == 0 for generic, _ in plans)
+        assert modes and set(modes) == {"force_custom_plan"}
+    else:
+        # Run more than five times on one connection, and never prepared.
+        assert max(record.runs.values()) > 5
+        assert plans == []
+        assert modes and set(modes) == {"force_custom_plan"}
 
 
 # ---- summaries -----------------------------------------------------------------------------------
