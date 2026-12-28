@@ -1584,7 +1584,7 @@
     "phoneNumberId": "Meta Phone Number ID",
     "wabaId": "WABA ID",
     "accessToken": "Access token (leave blank to keep existing)",
-    "verifyToken": "Webhook verify token",
+    "verifyToken": "Webhook verify token (leave blank to keep existing)",
     "coexistenceStatus": "Coexistence status",
     "statuses": {
       "pending": "Pending eligibility",
@@ -1595,6 +1595,29 @@
     "saveConnection": "Save connection",
     "enableSandbox": "Enable local sandbox",
     "connectionSaved": "WhatsApp Cloud API connection saved",
-    "tokenSaved": "Token stored encrypted"
+    "tokenSaved": "Token stored encrypted",
+    "olderHidden": "Only the latest 200 messages are shown.",
+    "noMessages": "No messages in this chat yet.",
+    "notConfirmed": "Not confirmed",
+    "notConfirmedHint": "WhatsApp did not confirm this message. Check with the customer or in WhatsApp before sending it again.",
+    "templateLanguage": "Template language",
+    "languages": {
+      "enUS": "English (US)",
+      "en": "English",
+      "ar": "Arabic"
+    },
+    "templateValues": "Template values (optional, one per line)",
+    "templateValuesHint": "Values fill the template's '{{1}}', '{{2}}'… placeholders in order. The customer receives the approved template text.",
+    "tooManyValues": "Use at most {max} values.",
+    "valueTooLong": "Each value can be at most {max, number, ::group-off} characters.",
+    "unread": "{count, plural, one {# unread message} other {# unread messages}}",
+    "delivery": {
+      "received": "Received",
+      "queued": "Queued",
+      "sent": "Sent",
+      "delivered": "Delivered",
+      "read": "Read",
+      "failed": "Not delivered"
+    }
   }
 }

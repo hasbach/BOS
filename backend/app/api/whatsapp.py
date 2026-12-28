@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import hmac
+import re
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import partial
+from typing import Any
 
 from flask import Blueprint, Response, current_app, jsonify, request
 from flask.typing import ResponseReturnValue
@@ -20,15 +23,23 @@ from app.core.request_context import (
     current_user,
     not_found_in_scope,
     not_found_in_tenant,
+    on_commit,
     request_db,
 )
 from app.errors import ApiError
 from app.services import whatsapp
 from app.services.common import NotFound
 from app.services.orders import OrderConflict, OutOfScope
-from app.services.whatsapp import COEXISTENCE_STATUSES, MESSAGE_TYPES
+from app.services.whatsapp import (
+    COEXISTENCE_STATUSES,
+    DEFAULT_TEMPLATE_LANGUAGE,
+    MESSAGE_TYPES,
+)
 
 bp = Blueprint("whatsapp", __name__, url_prefix="/api/v1")
+
+MAX_BODY_LENGTH = 4096
+_TEMPLATE_LANGUAGE = re.compile(r"[a-z]{2,3}(_[A-Z]{2})?")
 
 
 def _actor() -> whatsapp.Actor:
@@ -96,9 +107,15 @@ def save_connection() -> ResponseReturnValue:
             request_db(),
             _actor(),
             store_id=store_id,
-            phone_number_id=_opt("phone_number_id", 80),
-            waba_id=_opt("waba_id", 80),
-            display_phone=_opt("display_phone", 32),
+            identifiers={
+                field: _opt(field, limit)
+                for field, limit in (
+                    ("phone_number_id", 80),
+                    ("waba_id", 80),
+                    ("display_phone", 32),
+                )
+                if field in body
+            },
             access_token=_opt("access_token", 1000),
             webhook_verify_token=_opt("webhook_verify_token", 120),
             coexistence_status=status,
@@ -179,6 +196,20 @@ def get_conversation(conversation_id: uuid.UUID) -> ResponseReturnValue:
         ), 200
 
 
+def _template_params(raw: object) -> list[str] | None:
+    """The trimmed body parameters of a template (none if absent); None if not valid."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > 10:
+        return None
+    params = [param.strip() for param in raw if isinstance(param, str)]
+    if len(params) != len(raw) or len("\n".join(params)) > MAX_BODY_LENGTH:
+        return None
+    if any(not 1 <= len(p) <= 1024 or any(ch in p for ch in "\r\n\t") for p in params):
+        return None
+    return params
+
+
 @bp.post("/chat/conversations/<uuid:conversation_id>/messages")
 @require("chat.send", store_filtered=True)
 def send_message(conversation_id: uuid.UUID) -> ResponseReturnValue:
@@ -190,15 +221,28 @@ def send_message(conversation_id: uuid.UUID) -> ResponseReturnValue:
         errors["message_type"] = "invalid"
         mtype = "text"
 
-    raw_text = body.get("body")
-    msg_body = raw_text.strip() if isinstance(raw_text, str) else ""
-    if not msg_body:
-        errors["body"] = "required"
-
     raw_tpl = body.get("template_name")
     tpl = raw_tpl.strip()[:120] if isinstance(raw_tpl, str) and raw_tpl.strip() else None
-    if mtype == "template" and not tpl:
-        errors["template_name"] = "required"
+    template: dict[str, Any] = {}
+    if mtype == "template":
+        if not tpl:
+            errors["template_name"] = "required"
+        language = body.get("template_language")
+        if language is None:
+            language = DEFAULT_TEMPLATE_LANGUAGE
+        if not isinstance(language, str) or not _TEMPLATE_LANGUAGE.fullmatch(language):
+            errors["template_language"] = "invalid"
+        params = _template_params(body.get("template_params"))
+        if params is None:
+            errors["template_params"] = "invalid"
+        template = {"template_language": language, "template_params": params}
+        # What the customer receives, as far as BOS knows: Meta holds the template's own text.
+        msg_body = "\n".join(params or []) or tpl or ""
+    else:
+        raw_text = body.get("body")
+        msg_body = raw_text.strip() if isinstance(raw_text, str) else ""
+        if not msg_body:
+            errors["body"] = "required"
 
     order_id: uuid.UUID | None = None
     if body.get("order_id"):
@@ -212,18 +256,21 @@ def send_message(conversation_id: uuid.UUID) -> ResponseReturnValue:
 
     def _create() -> tuple[uuid.UUID, ResponseReturnValue]:
         with _outcomes():
-            mid, msg = whatsapp.send_message(
+            mid, msg, deliver = whatsapp.send_message(
                 request_db(),
                 current_user().access,
                 _actor(),
                 conversation_id=conversation_id,
                 message_type=mtype,
-                body=msg_body[:4096],
+                body=msg_body[:MAX_BODY_LENGTH],
                 template_name=tpl,
+                **template,
                 order_id=order_id,
                 secret_key=_secret_key(),
                 allow_sandbox=current_app.extensions["bos_config"].environment == "development",
             )
+        if deliver is not None:
+            on_commit(partial(deliver, engine_of(current_app)))
         return mid, (jsonify(msg), 201)
 
     def _replay(mid: uuid.UUID) -> ResponseReturnValue:

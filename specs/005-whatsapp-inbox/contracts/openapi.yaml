@@ -24,6 +24,15 @@ paths:
     put:
       tags: [chat]
       summary: Configure or update a store's WhatsApp Cloud API connection (permission store.manage)
+      description: |
+        Saving an existing connection keeps the identifiers and tokens that are not sent. The
+        response shows the values actually stored; the tokens are never returned, only
+        `has_token` and `has_verify_token`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ConnectionInput' }
       responses:
         '200': { description: OK }
         '400': { description: "`validation_failed` (`store_id: required`, `coexistence_status: invalid`)" }
@@ -41,7 +50,11 @@ paths:
       tags: [chat]
       summary: Start or open a conversation for a customer phone and store (permission chat.send, store-filtered)
       responses:
-        '201': { description: Created }
+        '201':
+          description: Created, or the existing conversation; same shape as GET
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConversationMessages' }
         '400': { description: "`validation_failed` (`store_id: required`, `customer_phone: required`, `customer_phone: invalid_phone`)" }
         '403': { description: "`forbidden`" }
         '404': { description: "`not_found`" }
@@ -49,11 +62,15 @@ paths:
   /chat/conversations/{conversationId}:
     get:
       tags: [chat]
-      summary: Get conversation details and message history (permission chat.view, store-filtered)
+      summary: Get conversation details and its newest messages (permission chat.view, store-filtered)
       parameters:
         - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        '200': { description: OK }
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConversationMessages' }
         '403': { description: "`forbidden`" }
         '404': { description: "`not_found`" }
 
@@ -63,9 +80,28 @@ paths:
       summary: Send a message, template, or order confirmation (permission chat.send, store-filtered; Idempotent)
       parameters:
         - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MessageInput' }
       responses:
-        '201': { description: Sent }
-        '400': { description: "`validation_failed` (`body: required`, `message_type: invalid`, `template_name: required`)" }
+        '201':
+          description: |
+            Stored. The message as saved before it is sent to Meta: `delivery_status` `queued` and
+            `error_message` `no_confirmation` (in the development sandbox: `sent` and null). The
+            outcome is stored before this answer is returned, so read the conversation to see
+            it: `sent`; `failed` with the reason when it was certainly not sent; or still
+            `queued` with `no_confirmation` when it is unknown whether Meta took the message.
+            It is never resent automatically. A repeat with the same `Idempotency-Key` sends
+            nothing and answers only `id` and `replayed: true`.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - { $ref: '#/components/schemas/Message' }
+                  - { $ref: '#/components/schemas/MessageReplay' }
+        '400': { description: "`validation_failed` (`body: required`, `message_type: invalid`, `template_name: required`, `template_language: invalid`, `template_params: invalid`)" }
         '403': { description: "`forbidden`" }
         '404': { description: "`not_found`" }
         '409': { description: "`window_expired` or `whatsapp_not_connected` or `idempotency_conflict` — 24-hour window expired or store not connected" }
@@ -92,8 +128,117 @@ paths:
     post:
       tags: [webhooks]
       summary: Official Meta WhatsApp Cloud API inbound message and status webhook (signed, idempotent)
+      description: |
+        A `failed` status stores the reason from its `errors[0]` (`error_data.details`, else
+        `message`, else `title`) in the message's `error_message`. A status without a reason
+        keeps the stored one, except `no_confirmation`, which any status clears. Malformed parts
+        of a payload are ignored.
       parameters:
         - { name: X-Hub-Signature-256, in: header, required: true, schema: { type: string } }
       responses:
         '200': { description: Accepted }
         '403': { description: "`forbidden` - missing or invalid webhook signature, or app secret not configured" }
+
+components:
+  schemas:
+    ConnectionInput:
+      type: object
+      required: [store_id]
+      properties:
+        store_id: { type: string, format: uuid }
+        phone_number_id:
+          type: [string, 'null']
+          description: Absent keeps the stored value; null or blank clears it.
+        waba_id:
+          type: [string, 'null']
+          description: Absent keeps the stored value; null or blank clears it.
+        display_phone:
+          type: [string, 'null']
+          description: Absent keeps the stored value; null or blank resets it to the store's WhatsApp number.
+        access_token:
+          type: [string, 'null']
+          writeOnly: true
+          description: Absent, null or blank keeps the stored token.
+        webhook_verify_token:
+          type: [string, 'null']
+          writeOnly: true
+          description: Absent, null or blank keeps the stored token.
+        coexistence_status:
+          type: string
+          enum: [pending, eligible, not_eligible, connected]
+          default: pending
+          description: Not kept when absent; the default is saved.
+        is_active:
+          type: boolean
+          default: true
+          description: Not kept when absent; the default is saved.
+
+    MessageInput:
+      type: object
+      properties:
+        message_type: { type: string, enum: [text, template, order_confirmation], default: text }
+        body:
+          type: string
+          description: Required for `text` and `order_confirmation`; ignored for `template`.
+        template_name:
+          type: string
+          description: Required for `template`.
+        template_language:
+          type: string
+          pattern: '^[a-z]{2,3}(_[A-Z]{2})?$'
+          default: en_US
+          description: Language code of the approved template; used for `template` only.
+        template_params:
+          type: array
+          maxItems: 10
+          items: { type: string, minLength: 1, maxLength: 1024 }
+          description: |
+            Values for the template's body placeholders, in order; used for `template` only.
+            Each is trimmed and may not contain a line break or a tab. Joined with line breaks
+            they must fit 4096 characters.
+        order_id: { type: string, format: uuid }
+
+    Message:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        direction: { type: string, enum: [inbound, outbound] }
+        message_type: { type: string, enum: [text, template, order_confirmation] }
+        body:
+          type: string
+          description: |
+            For a template: its parameters joined with line breaks, or the template name when it
+            has none.
+        template_name: { type: [string, 'null'] }
+        external_message_id: { type: [string, 'null'] }
+        delivery_status: { type: string, enum: [received, queued, sent, delivered, read, failed] }
+        error_message:
+          type: [string, 'null']
+          maxLength: 400
+          description: |
+            The reason for a failed message, or exactly `no_confirmation` for a `queued` message
+            that Meta may or may not have taken. Never contains the access token.
+        order_id: { type: [string, 'null'], format: uuid }
+        created_at: { type: string, format: date-time }
+
+    MessageReplay:
+      type: object
+      required: [id, replayed]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        replayed: { type: boolean, const: true }
+
+    ConversationMessages:
+      type: object
+      description: The conversation summary, plus its newest messages.
+      required: [messages, has_older_messages]
+      properties:
+        messages:
+          type: array
+          maxItems: 200
+          description: The newest 200 messages, oldest first.
+          items: { $ref: '#/components/schemas/Message' }
+        has_older_messages:
+          type: boolean
+          description: True when the conversation has more than the 200 messages returned.
