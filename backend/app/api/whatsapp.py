@@ -7,6 +7,7 @@ import re
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import partial
 from typing import Any
 
 from flask import Blueprint, Response, current_app, jsonify, request
@@ -22,6 +23,7 @@ from app.core.request_context import (
     current_user,
     not_found_in_scope,
     not_found_in_tenant,
+    on_commit,
     request_db,
 )
 from app.errors import ApiError
@@ -254,7 +256,7 @@ def send_message(conversation_id: uuid.UUID) -> ResponseReturnValue:
 
     def _create() -> tuple[uuid.UUID, ResponseReturnValue]:
         with _outcomes():
-            mid, msg = whatsapp.send_message(
+            mid, msg, deliver = whatsapp.send_message(
                 request_db(),
                 current_user().access,
                 _actor(),
@@ -267,6 +269,8 @@ def send_message(conversation_id: uuid.UUID) -> ResponseReturnValue:
                 secret_key=_secret_key(),
                 allow_sandbox=current_app.extensions["bos_config"].environment == "development",
             )
+        if deliver is not None:
+            on_commit(partial(deliver, engine_of(current_app)))
         return mid, (jsonify(msg), 201)
 
     def _replay(mid: uuid.UUID) -> ResponseReturnValue:

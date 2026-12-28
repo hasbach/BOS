@@ -30,6 +30,7 @@ import type {
   WhatsAppConversationSummary,
   WhatsAppMessage,
 } from "@/lib/chat";
+import { isApiError } from "@/lib/api";
 import { errorMessage } from "@/lib/errors";
 import { whatsAppUrl } from "@/lib/orders";
 import { useSeed } from "@/lib/seed";
@@ -43,6 +44,11 @@ const STATUSES: CoexistenceStatus[] = ["pending", "eligible", "not_eligible", "c
 
 function isAbortError(err: unknown): boolean {
   return (err instanceof DOMException || err instanceof Error) && err.name === "AbortError";
+}
+
+/** A send that may still have reached the server: it must be repeated under the same key. */
+function isNoAnswer(err: unknown): boolean {
+  return !isApiError(err) || err.code === "network_error" || err.code === "unexpected_response" || err.status >= 500;
 }
 
 const LANGUAGES = [
@@ -98,6 +104,8 @@ function usePolling(
 function MessageBubble({ message }: { message: WhatsAppMessage }) {
   const t = useTranslations("chat");
   const failed = message.delivery_status === "failed";
+  // WhatsApp gave no clear answer: the message may or may not have arrived.
+  const unconfirmed = message.delivery_status === "queued" && message.error_message === "no_confirmation";
   return (
     <div
       data-message-id={message.id}
@@ -106,9 +114,12 @@ function MessageBubble({ message }: { message: WhatsAppMessage }) {
       <div dir="auto">{message.body}</div>
       <div className={styles.meta} style={{ marginTop: 4 }}>
         {message.template_name ? <bdi>[{message.template_name}] · </bdi> : null}
-        <span className={failed ? styles.failed : undefined}>{t(`delivery.${message.delivery_status}`)}</span>
+        <span className={failed ? styles.failed : unconfirmed ? styles.unconfirmed : undefined}>
+          {unconfirmed ? t("notConfirmed") : t(`delivery.${message.delivery_status}`)}
+        </span>
       </div>
-      {failed && message.error_message ? (
+      {unconfirmed ? <div className={`${styles.meta} ${styles.unconfirmed}`}>{t("notConfirmedHint")}</div> : null}
+      {failed && message.error_message && message.error_message !== "no_confirmation" ? (
         <div className={`${styles.meta} ${styles.failed}`} dir="auto">
           {message.error_message}
         </div>
@@ -181,6 +192,8 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
   const threadVersionRef = useRef(0);
   const listVersionRef = useRef(0);
   const listStaleRef = useRef(false);
+  // Per conversation: the send that got no definite answer, so that repeating it cannot deliver twice.
+  const attemptsRef = useRef(new Map<string, { key: string; body: string }>());
 
   const showThread = (detail: WhatsAppConversationDetail) => {
     openRequestRef.current += 1;
@@ -218,6 +231,7 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
       threadVersionRef.current += 1;
       setActive(detail);
     }
+    return detail;
   };
 
   usePolling(
@@ -377,28 +391,51 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
     setBanner(null);
     threadVersionRef.current += 1;
     const signal = unmountAbortRef.current?.signal;
-    try {
-      const sent = await sendChatMessage(
-        convId,
-        asTemplate
-          ? {
-              message_type: "template",
-              template_name: templateName.trim(),
-              template_language: templateLanguage,
-              template_params: templateParams,
-            }
-          : { message_type: "text", body: replyText.trim() },
-        crypto.randomUUID(),
-      );
-      // A failed send keeps what was typed so it can be tried again.
-      if (sent.delivery_status !== "failed" && draftsForRef.current === convId) {
-        if (asTemplate) setTemplateValues("");
-        else setReplyText("");
-      }
-      await refreshAfterChange(convId, signal);
-    } catch (err) {
+    const payload: Parameters<typeof sendChatMessage>[1] = asTemplate
+      ? {
+          message_type: "template",
+          template_name: templateName.trim(),
+          template_language: templateLanguage,
+          template_params: templateParams,
+        }
+      : { message_type: "text", body: replyText.trim() };
+    const serialised = JSON.stringify(payload);
+    let attempt = attemptsRef.current.get(convId);
+    if (attempt?.body !== serialised) {
+      attempt = { key: crypto.randomUUID(), body: serialised };
+      attemptsRef.current.set(convId, attempt);
+    }
+    // Text changed while the send was in flight is not what was sent, so it stays.
+    const clearDraft = () => {
+      if (draftsForRef.current !== convId) return;
+      if (asTemplate) setTemplateValues((now) => (now === templateValues ? "" : now));
+      else setReplyText((now) => (now === replyText ? "" : now));
+    };
+    const showError = (err: unknown) => {
       if (!signal?.aborted && !isAbortError(err)) {
         setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+      }
+    };
+    try {
+      let sentId: string;
+      try {
+        sentId = (await sendChatMessage(convId, payload, attempt.key)).id;
+        attemptsRef.current.delete(convId);
+      } catch (err) {
+        showError(err);
+        if (!isNoAnswer(err)) attemptsRef.current.delete(convId);
+        // It may have gone through: show it if so, without replacing the banner.
+        else if (!signal?.aborted) await refreshAfterChange(convId, signal).catch(() => undefined);
+        return;
+      }
+      try {
+        const detail = await refreshAfterChange(convId, signal);
+        // A failed send keeps what was typed so it can be tried again.
+        if (detail?.messages.find((m) => m.id === sentId)?.delivery_status !== "failed") clearDraft();
+      } catch (err) {
+        // The message is saved, so sending the draft again would repeat it.
+        clearDraft();
+        showError(err);
       }
     } finally {
       if (!signal?.aborted) setBusy(false);
@@ -517,7 +554,7 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
               <div className={styles.thread} ref={threadRef}>
                 {active.has_older_messages ? <p className={styles.olderNote}>{t("olderHidden")}</p> : null}
                 {active.messages.length === 0 ? (
-                  <Empty title={t("noConversations")} />
+                  <Empty title={t("noMessages")} />
                 ) : (
                   active.messages.map((m) => <MessageBubble key={m.id} message={m} />)
                 )}

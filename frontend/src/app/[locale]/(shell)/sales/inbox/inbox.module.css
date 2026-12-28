@@ -142,6 +142,11 @@
   font-weight: 600;
 }
 
+.unconfirmed {
+  color: var(--warn-fg);
+  font-weight: 600;
+}
+
 .fallbackLink {
   display: inline-flex;
   align-items: center;

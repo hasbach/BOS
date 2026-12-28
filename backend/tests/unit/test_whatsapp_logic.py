@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
+import socket
+import ssl
 import urllib.error
 import urllib.request
 import uuid
@@ -16,6 +19,7 @@ import pytest
 from app import create_app
 from app.core.permissions import STORE_SCOPED, Access, Decision, Role
 from app.services.whatsapp import (
+    NO_CONFIRMATION,
     _dispatch_to_meta_cloud_api,
     decrypt_token,
     encrypt_token,
@@ -76,11 +80,11 @@ def _dispatch(**changes: Any) -> tuple[str | None, str, str | None]:
     return _dispatch_to_meta_cloud_api(**{**call, **changes})
 
 
-def _refuse(monkeypatch: pytest.MonkeyPatch, answer: bytes) -> None:
+def _refuse(
+    monkeypatch: pytest.MonkeyPatch, answer: bytes, code: int = 400, reason: str = "Bad Request"
+) -> None:
     def urlopen(req: urllib.request.Request, timeout: int) -> io.BytesIO:
-        raise urllib.error.HTTPError(
-            req.full_url, 400, "Bad Request", Message(), io.BytesIO(answer)
-        )
+        raise urllib.error.HTTPError(req.full_url, code, reason, Message(), io.BytesIO(answer))
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
 
@@ -173,3 +177,100 @@ def test_token_with_a_line_break_is_not_repeated_in_the_reason(
     assert reason is not None
     assert "EAAGfirst" not in reason
     assert "secondhalf" not in reason
+
+
+UNKNOWN = (None, "queued", NO_CONFIRMATION)
+
+
+def _raise(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+    def urlopen(req: urllib.request.Request, timeout: int) -> io.BytesIO:
+        raise error
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed")),
+        urllib.error.URLError(ConnectionRefusedError(10061, "refused")),
+        urllib.error.URLError(ssl.SSLCertVerificationError(1, "certificate verify failed")),
+        ValueError("Invalid header value"),
+        http.client.InvalidURL("URL can't contain control characters"),
+    ],
+)
+def test_a_message_that_never_left_is_failed(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    _raise(monkeypatch, error)
+    assert _dispatch() == (None, "failed", str(error))
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError("timed out"),
+        urllib.error.URLError(TimeoutError("timed out")),
+        http.client.RemoteDisconnected("closed without response"),
+        ConnectionResetError(10054, "reset"),
+        urllib.error.URLError(ConnectionResetError(10054, "reset")),
+        urllib.error.URLError(ssl.SSLEOFError(8, "EOF")),
+        http.client.BadStatusLine("junk"),
+        RuntimeError("unexpected"),
+    ],
+)
+def test_a_message_that_may_have_left_stays_unconfirmed(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: Exception
+) -> None:
+    _raise(monkeypatch, error)
+    assert _dispatch(body="Private words") == UNKNOWN
+    assert TOKEN not in caplog.text
+    assert "Private words" not in caplog.text
+
+
+@pytest.mark.parametrize("code", [500, 502, 503, 504])
+def test_a_server_error_of_meta_stays_unconfirmed(
+    monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    _refuse(monkeypatch, b'{"error": {"message": "Try later"}}', code, "Server error")
+    assert _dispatch() == UNKNOWN
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        b"",
+        b"<html>",
+        b"\xff",
+        b"[]",
+        b"1",
+        b"{}",
+        b'{"messages": []}',
+        b'{"messages": {"id": "x"}}',
+        b'{"messages": ["x"]}',
+        b'{"messages": [{}]}',
+        b'{"messages": [{"id": null}]}',
+        b'{"messages": [{"id": 5}]}',
+        b'{"messages": [{"id": " "}]}',
+    ],
+)
+def test_an_acceptance_without_a_message_id_stays_unconfirmed(
+    monkeypatch: pytest.MonkeyPatch, answer: bytes
+) -> None:
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: io.BytesIO(answer))
+    assert _dispatch() == UNKNOWN
+
+
+@pytest.mark.parametrize(
+    "error",
+    [http.client.IncompleteRead(b"{"), TimeoutError("timed out"), ConnectionResetError("reset")],
+)
+def test_an_answer_cut_short_stays_unconfirmed(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    class CutShort(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            raise error
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: CutShort())
+    assert _dispatch() == UNKNOWN

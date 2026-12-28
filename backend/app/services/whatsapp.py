@@ -11,13 +11,18 @@ import hashlib
 import hmac
 import http.client
 import json
+import logging
 import secrets
+import socket
+import ssl
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any
 
 from sqlalchemy import Engine, text
@@ -36,6 +41,13 @@ MESSAGE_TYPES = frozenset({"text", "template", "order_confirmation"})
 DEFAULT_TEMPLATE_LANGUAGE = "en_US"
 MESSAGE_PAGE_SIZE = 200
 MAX_REASON_LENGTH = 400
+# The error_message of a queued message: Meta may or may not have it, so it is never resent.
+NO_CONFIRMATION = "no_confirmation"
+
+log = logging.getLogger("bos.whatsapp")
+
+# Sends a committed message; the argument is the engine for its own short transactions.
+Deliver = Callable[[Engine], None]
 
 
 @dataclass(frozen=True)
@@ -447,6 +459,18 @@ def _refusal_reason(exc: Exception) -> str:
     return str(exc)
 
 
+def _never_sent(exc: Exception) -> bool:
+    """True only when Meta certainly did not take the message, so sending again is safe."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return 400 <= exc.code < 500
+    if isinstance(exc, urllib.error.URLError):
+        return isinstance(
+            exc.reason, socket.gaierror | ConnectionRefusedError | ssl.SSLCertVerificationError
+        )
+    # http.client refuses a bad header or URL before it connects.
+    return isinstance(exc, ValueError | http.client.InvalidURL)
+
+
 def _dispatch_to_meta_cloud_api(
     *,
     phone_number_id: str,
@@ -458,7 +482,11 @@ def _dispatch_to_meta_cloud_api(
     template_language: str = DEFAULT_TEMPLATE_LANGUAGE,
     template_params: Sequence[str] = (),
 ) -> tuple[str | None, str, str | None]:
-    """Send via official Meta Graph API. Returns (external_id, delivery_status, error_message)."""
+    """Send via official Meta Graph API. Returns (external_id, delivery_status, error_message).
+
+    ``sent`` needs Meta's message id and ``failed`` needs certainty that nothing was sent;
+    everything else (a timeout, a dropped connection, a server error) stays ``queued``.
+    """
     digits = "".join(ch for ch in to_phone if ch.isdigit())
     url = f"https://graph.facebook.com/v21.0/{phone_number_id}/messages"
     payload: dict[str, Any]
@@ -497,17 +525,62 @@ def _dispatch_to_meta_cloud_api(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=8) as resp:  # noqa: S310
-            data = json.loads(resp.read().decode("utf-8"))
-            msgs = data.get("messages") or []
-            ext_id = msgs[0].get("id") if msgs and isinstance(msgs[0], dict) else None
-            return ext_id, "sent", None
-    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        resp = urllib.request.urlopen(req, timeout=8)  # noqa: S310
+    except Exception as exc:
+        if not _never_sent(exc):
+            # Only the type: the text of an exception can quote the request.
+            log.warning("no confirmation from Meta for a message (%s)", type(exc).__name__)
+            return None, "queued", NO_CONFIRMATION
         reason = _refusal_reason(exc)
         # Piece by piece: http.client quotes a refused header with its line breaks escaped.
         for piece in access_token.split():
             reason = reason.replace(piece, "[redacted]")
         return None, "failed", reason[:MAX_REASON_LENGTH]
+    ext_id = ""
+    with suppress(Exception), resp:
+        ext_id = _clean(json.loads(resp.read())["messages"][0]["id"])
+    if not ext_id:
+        log.warning("Meta accepted a message without a readable message id")
+        return None, "queued", NO_CONFIRMATION
+    return ext_id, "sent", None
+
+
+def deliver_message(
+    engine: Engine, *, tenant_id: uuid.UUID, message_id: uuid.UUID, **call: Any
+) -> None:
+    """Send a committed message to Meta and store the outcome. Never raises, never retries.
+
+    A request that lost a race on its idempotency key also gets here, but its message was
+    rolled back: only a message that exists and awaits its first dispatch is sent. No
+    transaction is open during the call.
+    """
+    awaiting = (
+        "id = :id AND delivery_status = 'queued' AND error_message = :unconfirmed "
+        "AND external_message_id IS NULL"
+    )
+    params = {"id": message_id, "unconfirmed": NO_CONFIRMATION}
+    try:
+        with tenant_transaction(engine, tenant_id) as db:
+            found = db.execute(
+                text(f"SELECT 1 FROM whatsapp_messages WHERE {awaiting}"),  # noqa: S608
+                params,
+            ).one_or_none()
+        if found is None:
+            return
+        ext_id, delivery_status, err_msg = _dispatch_to_meta_cloud_api(**call)
+        if delivery_status == "queued":
+            return
+        with tenant_transaction(engine, tenant_id) as db:
+            db.execute(
+                text(
+                    "UPDATE whatsapp_messages SET external_message_id = :ext, "  # noqa: S608
+                    f"delivery_status = :st, error_message = :err WHERE {awaiting}"
+                ),
+                {**params, "ext": ext_id, "st": delivery_status, "err": err_msg},
+            )
+    except Exception as exc:
+        # Only the type: the text of an exception can quote the token or the message.
+        log.error("message %s stays unconfirmed (%s)", message_id, type(exc).__name__)
 
 
 def send_message(
@@ -524,7 +597,12 @@ def send_message(
     order_id: uuid.UUID | None = None,
     secret_key: str,
     allow_sandbox: bool = False,
-) -> tuple[uuid.UUID, dict[str, Any]]:
+) -> tuple[uuid.UUID, dict[str, Any], Deliver | None]:
+    """Store an outbound message, without any network call.
+
+    The last value sends it; the caller must run it only once this work is committed. It is
+    None when there is nothing to send (the development sandbox).
+    """
     conv = db.execute(
         text(
             "SELECT c.*, wc.phone_number_id, wc.access_token_encrypted, "
@@ -556,15 +634,20 @@ def send_message(
     ext_id: str | None = None
     delivery_status = "sent"
     err_msg: str | None = None
+    deliver: Deliver | None = None
+    mid = uuid.uuid4()
 
     sandbox = str(conv.phone_number_id or "").startswith("sandbox")
     if sandbox and allow_sandbox:
         ext_id = f"sandbox-{uuid.uuid4().hex[:16]}"
     elif conv.phone_number_id and conv.access_token_encrypted and not sandbox:
-        token = decrypt_token(conv.access_token_encrypted, secret_key)
-        ext_id, delivery_status, err_msg = _dispatch_to_meta_cloud_api(
+        delivery_status, err_msg = "queued", NO_CONFIRMATION
+        deliver = partial(
+            deliver_message,
+            tenant_id=actor.tenant_id,
+            message_id=mid,
             phone_number_id=str(conv.phone_number_id),
-            access_token=token,
+            access_token=decrypt_token(conv.access_token_encrypted, secret_key),
             to_phone=str(conv.customer_phone),
             message_type=message_type,
             body=body,
@@ -575,7 +658,6 @@ def send_message(
     else:
         raise OrderConflict("whatsapp_not_connected", "The WhatsApp connection is incomplete")
 
-    mid = uuid.uuid4()
     row = db.execute(
         text(
             "INSERT INTO whatsapp_messages "
@@ -620,7 +702,7 @@ def send_message(
         data={"message_type": message_type, "delivery_status": delivery_status},
         ip=actor.ip,
     )
-    return mid, {
+    message = {
         "id": str(row.id),
         "direction": row.direction,
         "message_type": row.message_type,
@@ -632,6 +714,7 @@ def send_message(
         "order_id": str(row.order_id) if row.order_id else None,
         "created_at": row.created_at.isoformat(),
     }
+    return mid, message, deliver
 
 
 def record_inbound_message(
@@ -803,7 +886,8 @@ def process_webhook_payload(engine: Engine, payload: dict[str, Any]) -> int:
                         text(
                             "UPDATE whatsapp_messages AS m "
                             "SET delivery_status = v.st, "
-                            "error_message = coalesce(v.reason, m.error_message) "
+                            "error_message = "
+                            "coalesce(v.reason, nullif(m.error_message, :unconfirmed)) "
                             "FROM unnest(CAST(:exts AS text[]), CAST(:sts AS text[]), "
                             "CAST(:reasons AS text[])) AS v(ext, st, reason) "
                             "WHERE m.external_message_id = v.ext"
@@ -812,6 +896,7 @@ def process_webhook_payload(engine: Engine, payload: dict[str, Any]) -> int:
                             "exts": list(status_by_ext.keys()),
                             "sts": list(status_by_ext.values()),
                             "reasons": [reason_by_ext.get(ext) for ext in status_by_ext],
+                            "unconfirmed": NO_CONFIRMATION,
                         },
                     )
     return processed

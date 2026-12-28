@@ -105,8 +105,8 @@ export async function sendChatMessage(
     | { message_type: "text" | "order_confirmation"; body: string; order_id?: string | null }
     | { message_type: "template"; template_name: string; template_language: string; template_params: string[] },
   idempotencyKey: string,
-): Promise<WhatsAppMessage> {
-  return api.post<WhatsAppMessage>(`/chat/conversations/${conversationId}/messages`, body, {
+): Promise<WhatsAppMessage | { id: string; replayed: true }> {
+  return api.post<WhatsAppMessage | { id: string; replayed: true }>(`/chat/conversations/${conversationId}/messages`, body, {
     idempotencyKey,
   });
 }

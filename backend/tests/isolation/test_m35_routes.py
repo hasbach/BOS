@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import hmac
+import io
 import json
+import threading
+import urllib.error
+import urllib.request
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
@@ -14,6 +18,7 @@ import pytest
 from flask import Flask
 from flask.testing import FlaskClient
 from sqlalchemy import Connection, Engine, text
+from sqlalchemy.orm import Session
 
 from app.config import Config
 from app.core.db import engine_of
@@ -468,3 +473,243 @@ def test_malformed_webhook_payloads_do_not_raise(
         named = {"wa_id": "96170123456", "profile": {"name": junk}}
         message = {"from": "96170123456", "text": {"body": junk}}
         assert _webhook(app, {"contacts": [named], "messages": [message]}) == 1
+
+
+# ---- One send, one call to Meta -------------------------------------------------------------
+
+
+Send = Callable[..., Any]
+
+
+@pytest.fixture()
+def chat(
+    user_client: Callable[[uuid.UUID, uuid.UUID], FlaskClient],
+    fresh_staffed_tenants: TwoTenants,
+) -> tuple[FlaskClient, str]:
+    """A connected store's owner and the URL of an open conversation."""
+    a = fresh_staffed_tenants.a
+    owner = user_client(a.user_id, a.tenant_id)
+    _connect(owner, a, phone_number_id="123456789", access_token="test-token")
+    return owner, f"{CONVS}/{_start_chat(owner, a)['id']}"
+
+
+TEMPLATE = {"message_type": "template", "template_name": "order_ready"}
+
+
+def _send(owner: FlaskClient, url: str, key: str | None = None) -> Any:
+    headers = {**CSRF, "Idempotency-Key": key} if key else CSRF
+    return owner.post(f"{url}/messages", headers=headers, json=TEMPLATE)
+
+
+def _outcome(owner: FlaskClient, url: str) -> tuple[str, str | None, str | None]:
+    [message] = owner.get(url).get_json()["messages"]
+    return message["delivery_status"], message["external_message_id"], message["error_message"]
+
+
+def test_meta_is_called_once_the_message_is_committed(
+    app: Flask,
+    chat: tuple[FlaskClient, str],
+    owner_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, url = chat
+    seen: list[Any] = []
+
+    def urlopen(req: urllib.request.Request, timeout: int) -> io.BytesIO:
+        with owner_engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT delivery_status, error_message FROM whatsapp_messages")
+            ).one()
+            keys = conn.execute(
+                text("SELECT count(*) FROM idempotency_keys WHERE key = 'one'")
+            ).scalar_one()
+        # Nothing of the request holds a connection while Meta is slow to answer.
+        seen.append((*row, keys, engine_of(app).pool.checkedout()))  # type: ignore[attr-defined]
+        return io.BytesIO(b'{"messages": [{"id": "wamid.1"}]}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    first = _send(owner, url, "one")
+    assert first.status_code == 201, first.get_json()
+    answer = first.get_json()
+    assert (answer["delivery_status"], answer["error_message"]) == ("queued", "no_confirmation")
+    assert answer["external_message_id"] is None
+    assert seen == [("queued", "no_confirmation", 1, 0)]
+    assert _outcome(owner, url) == ("sent", "wamid.1", None)
+
+    again = _send(owner, url, "one")
+    assert (again.status_code, again.get_json()) == (201, {"id": answer["id"], "replayed": True})
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            urllib.error.URLError(ConnectionRefusedError("refused")),
+            ("failed", None, "<urlopen error refused>"),
+        ),
+        (TimeoutError("timed out"), ("queued", None, "no_confirmation")),
+        (RuntimeError("unexpected"), ("queued", None, "no_confirmation")),
+    ],
+)
+def test_the_outcome_is_stored_before_the_answer_and_not_retried(
+    chat: tuple[FlaskClient, str],
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    expected: tuple[str, str | None, str | None],
+) -> None:
+    owner, url = chat
+    calls: list[str] = []
+
+    def urlopen(req: urllib.request.Request, timeout: int) -> io.BytesIO:
+        calls.append(req.full_url)
+        raise error
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    for _ in range(2):
+        assert _send(owner, url, "one").status_code == 201
+        assert _outcome(owner, url) == expected
+    assert len(calls) == 1
+
+
+def test_a_crash_while_sending_leaves_the_message_unconfirmed(
+    chat: tuple[FlaskClient, str],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    owner, url = chat
+
+    def dispatch(**call: Any) -> tuple[str | None, str, str | None]:
+        raise RuntimeError(f"broken with {call['access_token']}")
+
+    monkeypatch.setattr(whatsapp, "_dispatch_to_meta_cloud_api", dispatch)
+    assert _send(owner, url).status_code == 201
+    assert _outcome(owner, url) == ("queued", None, "no_confirmation")
+    assert "RuntimeError" in caplog.text
+    assert "test-token" not in caplog.text
+
+
+def test_an_outcome_that_cannot_be_stored_leaves_the_message_unconfirmed(
+    chat: tuple[FlaskClient, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner, url = chat
+    too_long = "w" * 161  # the column holds 160 characters
+    monkeypatch.setattr(
+        whatsapp, "_dispatch_to_meta_cloud_api", lambda **_: (too_long, "sent", None)
+    )
+    assert _send(owner, url).status_code == 201
+    assert _outcome(owner, url) == ("queued", None, "no_confirmation")
+
+
+@pytest.mark.parametrize("broken", ["commit", "view"])
+def test_nothing_is_sent_when_the_message_is_not_saved(
+    chat: tuple[FlaskClient, str], monkeypatch: pytest.MonkeyPatch, broken: str
+) -> None:
+    owner, url = chat
+    calls: list[Any] = []
+
+    def dispatch(**call: Any) -> tuple[str, str, None]:
+        calls.append(call)
+        return "wamid.1", "sent", None
+
+    def fail(*_: Any, **__: Any) -> None:
+        raise RuntimeError("broken")
+
+    monkeypatch.setattr(whatsapp, "_dispatch_to_meta_cloud_api", dispatch)
+    with monkeypatch.context() as patch:
+        if broken == "commit":
+            patch.setattr(Session, "commit", fail)
+        else:
+            patch.setattr(whatsapp.audit, "record", fail)
+            patch.setitem(owner.application.config, "PROPAGATE_EXCEPTIONS", False)
+        assert _send(owner, url, "one").status_code == 500
+    assert calls == []
+    assert owner.get(url).get_json()["messages"] == []
+    # The same key is free again, and this time the message is sent.
+    assert _send(owner, url, "one").status_code == 201
+    assert len(calls) == 1
+
+
+def test_simultaneous_duplicates_reach_meta_once(
+    chat: tuple[FlaskClient, str],
+    user_client: Callable[[uuid.UUID, uuid.UUID], FlaskClient],
+    fresh_staffed_tenants: TwoTenants,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, url = chat
+    a = fresh_staffed_tenants.a
+    clients = [user_client(a.user_id, a.tenant_id) for _ in range(2)]
+    both_creating = threading.Barrier(2, timeout=10)
+    delivered: list[uuid.UUID] = []
+    calls: list[Any] = []
+    results: list[Any] = [None, None]
+    decrypt, deliver = whatsapp.decrypt_token, whatsapp.deliver_message
+
+    def decrypt_together(sealed: str, secret_key: str) -> str:
+        both_creating.wait()  # both are past the key lookup, so one must lose the race
+        return decrypt(sealed, secret_key)
+
+    def counting_deliver(engine: Engine, **call: Any) -> None:
+        delivered.append(call["message_id"])
+        deliver(engine, **call)
+
+    def dispatch(**call: Any) -> tuple[str, str, None]:
+        calls.append(call)
+        return f"wamid.{len(calls)}", "sent", None
+
+    monkeypatch.setattr(whatsapp, "decrypt_token", decrypt_together)
+    monkeypatch.setattr(whatsapp, "deliver_message", counting_deliver)
+    monkeypatch.setattr(whatsapp, "_dispatch_to_meta_cloud_api", dispatch)
+
+    def send(index: int) -> None:
+        results[index] = _send(clients[index], url, "race")
+
+    threads = [threading.Thread(target=send, args=(i,)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert [r.status_code for r in results] == [201, 201], [r.get_json() for r in results]
+    assert len({r.get_json()["id"] for r in results}) == 1
+    assert len(set(delivered)) == 2  # the loser's callback ran too, for its rolled-back message
+    assert len(calls) == 1
+    assert _outcome(owner, url) == ("sent", "wamid.1", None)
+
+
+def test_the_sandbox_is_sent_at_once_without_a_call(
+    app: Flask,
+    config: Config,
+    chat: tuple[FlaskClient, str],
+    fresh_staffed_tenants: TwoTenants,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, url = chat
+    calls: list[Any] = []
+    monkeypatch.setattr(whatsapp, "_dispatch_to_meta_cloud_api", lambda **call: calls.append(call))
+    monkeypatch.setitem(app.extensions, "bos_config", replace(config, environment="development"))
+    _connect(owner, fresh_staffed_tenants.a, phone_number_id="sandbox-1")
+    sent = _send(owner, url)
+    assert sent.status_code == 201, sent.get_json()
+    assert (sent.get_json()["delivery_status"], sent.get_json()["error_message"]) == ("sent", None)
+    assert _outcome(owner, url)[0] == "sent"
+    assert calls == []
+
+
+@pytest.mark.parametrize("status", ["sent", "delivered", "read", "failed"])
+def test_a_status_webhook_clears_a_leftover_no_confirmation(
+    app: Flask,
+    chat: tuple[FlaskClient, str],
+    owner_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+) -> None:
+    owner, url = chat
+    monkeypatch.setattr(
+        whatsapp, "_dispatch_to_meta_cloud_api", lambda **_: (None, "queued", "no_confirmation")
+    )
+    assert _send(owner, url).status_code == 201
+    with owner_engine.begin() as conn:
+        conn.execute(text("UPDATE whatsapp_messages SET external_message_id = 'wamid.late'"))
+    _webhook(app, {"statuses": [{"id": "wamid.late", "status": status}]})
+    assert _outcome(owner, url) == (status, "wamid.late", None)

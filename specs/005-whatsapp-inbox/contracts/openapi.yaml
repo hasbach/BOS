@@ -88,11 +88,19 @@ paths:
       responses:
         '201':
           description: |
-            Stored. `delivery_status` is `failed` when Meta refused the message, with Meta's own
-            reason in `error_message`.
+            Stored. The message as saved before it is sent to Meta: `delivery_status` `queued` and
+            `error_message` `no_confirmation` (in the development sandbox: `sent` and null). The
+            outcome is stored before this answer is returned, so read the conversation to see
+            it: `sent`; `failed` with the reason when it was certainly not sent; or still
+            `queued` with `no_confirmation` when it is unknown whether Meta took the message.
+            It is never resent automatically. A repeat with the same `Idempotency-Key` sends
+            nothing and answers only `id` and `replayed: true`.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Message' }
+              schema:
+                anyOf:
+                  - { $ref: '#/components/schemas/Message' }
+                  - { $ref: '#/components/schemas/MessageReplay' }
         '400': { description: "`validation_failed` (`body: required`, `message_type: invalid`, `template_name: required`, `template_language: invalid`, `template_params: invalid`)" }
         '403': { description: "`forbidden`" }
         '404': { description: "`not_found`" }
@@ -123,7 +131,8 @@ paths:
       description: |
         A `failed` status stores the reason from its `errors[0]` (`error_data.details`, else
         `message`, else `title`) in the message's `error_message`. A status without a reason
-        keeps the stored one. Malformed parts of a payload are ignored.
+        keeps the stored one, except `no_confirmation`, which any status clears. Malformed parts
+        of a payload are ignored.
       parameters:
         - { name: X-Hub-Signature-256, in: header, required: true, schema: { type: string } }
       responses:
@@ -206,9 +215,19 @@ components:
         error_message:
           type: [string, 'null']
           maxLength: 400
-          description: Meta's reason for a failed message. Never contains the access token.
+          description: |
+            The reason for a failed message, or exactly `no_confirmation` for a `queued` message
+            that Meta may or may not have taken. Never contains the access token.
         order_id: { type: [string, 'null'], format: uuid }
         created_at: { type: string, format: date-time }
+
+    MessageReplay:
+      type: object
+      required: [id, replayed]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        replayed: { type: boolean, const: true }
 
     ConversationMessages:
       type: object

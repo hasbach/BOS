@@ -9,7 +9,7 @@ import type {
   WhatsAppMessage,
 } from "@/lib/chat";
 
-import { apiError, mockApi, reply } from "../helpers/fetch";
+import { apiError, mockApi, networkFailure, reply } from "../helpers/fetch";
 import type { Call } from "../helpers/fetch";
 import { meWith, renderMe } from "../helpers/shell";
 
@@ -271,6 +271,7 @@ describe("replying", () => {
   it("keeps the typed text when the send comes back failed", async () => {
     const state = world();
     state.sent = message("s1", "Yes", { direction: "outbound", delivery_status: "failed" });
+    state.threads["conv-1"] = detail({ messages: [message("m1", "First question"), state.sent] });
     serve(state);
     show();
     await open();
@@ -305,6 +306,215 @@ describe("replying", () => {
     release(reply(201, message("s1", "Yes")));
     await flush();
     expect(screen.getByRole("button", { name: /Karim Saad/ })).toBeTruthy();
+  });
+});
+
+describe("sending again", () => {
+  const BANNER = "Can't reach the server. Check your connection and try again.";
+  const sends = (calls: Call[]) => calls.filter((c) => c.method === "POST");
+  const keys = (calls: Call[]) => sends(calls).map((c) => c.headers["Idempotency-Key"]);
+  const send = () => click(screen.getByRole("button", { name: "Send" }));
+  const draft = () => valueOf("Type a reply…");
+
+  /** Each POST takes the next outcome; once they run out the server answers normally. */
+  function sending(outcomes: (() => Response | Promise<Response>)[], state = world()) {
+    return serve(state, (call) => (call.method === "POST" ? outcomes.shift()?.() : undefined));
+  }
+
+  async function compose(text = "Yes") {
+    show();
+    await open();
+    type("Type a reply…", text);
+  }
+
+  it.each([
+    ["a network error", networkFailure],
+    ["a server error", () => apiError(500, "internal_error")],
+    ["a gateway page", () => new Response("<html>", { status: 502 })],
+    ["an unreadable answer", () => new Response("<html>", { status: 201 })],
+  ])("reuses the key after %s, keeps the draft and refreshes quietly", async (_, outcome) => {
+    const calls = sending([outcome]);
+    await compose();
+    await send();
+    expect(draft()).toBe("Yes");
+    expect(threadCalls(calls)).toHaveLength(2);
+    expect(listCalls(calls)).toHaveLength(1);
+    await send();
+    expect(keys(calls)).toHaveLength(2);
+    expect(keys(calls)[1]).toBe(keys(calls)[0]);
+  });
+
+  it("keeps the send's banner when the quiet refresh fails too", async () => {
+    let down = false;
+    serve(world(), (call) => {
+      if (call.method === "POST") {
+        down = true;
+        return networkFailure();
+      }
+      return down ? apiError(500, "internal_error") : undefined;
+    });
+    await compose();
+    await send();
+    expect(screen.getByText(BANNER)).toBeTruthy();
+  });
+
+  it("shows a message that did go through although the answer was lost", async () => {
+    const state = world();
+    serve(state, (call) => {
+      if (call.method !== "POST") return undefined;
+      state.threads["conv-1"] = detail({ messages: [message("s1", "It arrived", { direction: "outbound" })] });
+      return networkFailure();
+    });
+    await compose();
+    await send();
+    expect(screen.getByText("It arrived")).toBeTruthy();
+  });
+
+  it("makes a new key when the text changes", async () => {
+    const calls = sending([networkFailure]);
+    await compose();
+    await send();
+    type("Type a reply…", "Yes please");
+    await send();
+    expect(keys(calls)[1]).not.toBe(keys(calls)[0]);
+  });
+
+  it("makes a new key for another conversation and remembers the first one", async () => {
+    const calls = sending([networkFailure]);
+    await compose();
+    await send();
+    await back();
+    await open(/Karim Saad/);
+    type("Type a reply…", "Yes");
+    await send();
+    await back();
+    await open();
+    type("Type a reply…", "Yes");
+    await send();
+    expect(keys(calls)[1]).not.toBe(keys(calls)[0]);
+    expect(keys(calls)[2]).toBe(keys(calls)[0]);
+  });
+
+  it.each([
+    ["a refusal", () => apiError(409, "window_expired")],
+    ["a success", () => reply(201, message("s1", "Yes"))],
+  ])("makes a new key after %s", async (_, outcome) => {
+    const calls = sending([outcome]);
+    await compose();
+    await send();
+    type("Type a reply…", "Yes");
+    await send();
+    expect(keys(calls)).toHaveLength(2);
+    expect(keys(calls)[1]).not.toBe(keys(calls)[0]);
+  });
+
+  it("clears the draft on a replayed answer", async () => {
+    sending([() => reply(201, { id: "s1", replayed: true })]);
+    await compose();
+    await send();
+    expect(draft()).toBe("");
+  });
+
+  it("keeps the draft when a replayed message had failed", async () => {
+    const state = world();
+    state.threads["conv-1"] = detail({
+      messages: [message("s1", "Yes", { direction: "outbound", delivery_status: "failed" })],
+    });
+    sending([() => reply(201, { id: "s1", replayed: true })], state);
+    await compose();
+    await send();
+    expect(draft()).toBe("Yes");
+  });
+
+  it("clears the draft when WhatsApp did not confirm", async () => {
+    const state = world();
+    state.sent = message("s1", "Yes", { direction: "outbound", delivery_status: "queued" });
+    state.threads["conv-1"] = detail({ messages: [{ ...state.sent, error_message: "no_confirmation" }] });
+    serve(state);
+    await compose();
+    await send();
+    expect(draft()).toBe("");
+  });
+
+  it("clears the draft when the message is saved but the refresh fails", async () => {
+    let saved = false;
+    serve(world(), (call) => {
+      if (call.method === "POST") {
+        saved = true;
+        return undefined;
+      }
+      return saved ? apiError(500, "internal_error") : undefined;
+    });
+    await compose();
+    await send();
+    expect(draft()).toBe("");
+    expect(screen.getByText("Something went wrong on our side. Please try again.")).toBeTruthy();
+  });
+
+  it.each([
+    ["succeeds", false],
+    ["cannot be refreshed", true],
+  ])("keeps text edited while a send that %s was in flight", async (_, refreshFails) => {
+    let release!: (r: Response) => void;
+    let saved = false;
+    serve(world(), (call) => {
+      if (call.method === "POST") return new Promise<Response>((resolve) => (release = resolve));
+      return saved && refreshFails ? apiError(500, "internal_error") : undefined;
+    });
+    await compose();
+    await send();
+    type("Type a reply…", "And one more thing");
+    saved = true;
+    release(reply(201, message("s1", "Yes")));
+    await flush();
+    expect(draft()).toBe("And one more thing");
+  });
+});
+
+describe("unconfirmed messages", () => {
+  const unconfirmed = () =>
+    world({
+      threads: {
+        "conv-1": detail({
+          messages: [
+            message("a", "Maybe", {
+              direction: "outbound",
+              delivery_status: "queued",
+              error_message: "no_confirmation",
+            }),
+          ],
+        }),
+      },
+    });
+
+  it("warns that WhatsApp did not confirm, without the raw code", async () => {
+    serve(unconfirmed());
+    show();
+    await open();
+    expect(screen.getByText("Not confirmed")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "WhatsApp did not confirm this message. Check with the customer or in WhatsApp before sending it again.",
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText("Not delivered")).toBeNull();
+    expect(document.body.textContent).not.toContain("no_confirmation");
+  });
+
+  it("says it in Arabic", async () => {
+    serve(unconfirmed());
+    show([SUMMARY], "ar");
+    await open();
+    expect(screen.getByText("غير مؤكدة")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("no_confirmation");
+  });
+
+  it("gives an empty chat its own text", async () => {
+    serve(world({ threads: { "conv-1": detail({ messages: [] }) } }));
+    show();
+    await open();
+    expect(screen.getByText("No messages in this chat yet.")).toBeTruthy();
+    expect(screen.queryByText("No WhatsApp conversations yet.")).toBeNull();
   });
 });
 

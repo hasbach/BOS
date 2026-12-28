@@ -1597,6 +1597,9 @@
     "connectionSaved": "WhatsApp Cloud API connection saved",
     "tokenSaved": "Token stored encrypted",
     "olderHidden": "Only the latest 200 messages are shown.",
+    "noMessages": "No messages in this chat yet.",
+    "notConfirmed": "Not confirmed",
+    "notConfirmedHint": "WhatsApp did not confirm this message. Check with the customer or in WhatsApp before sending it again.",
     "templateLanguage": "Template language",
     "languages": {
       "enUS": "English (US)",
