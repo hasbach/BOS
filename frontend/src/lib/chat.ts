@@ -50,7 +50,9 @@ export interface WhatsAppMessage {
 }
 
 export interface WhatsAppConversationDetail extends WhatsAppConversationSummary {
+  /** The newest 200, oldest first. */
   messages: WhatsAppMessage[];
+  has_older_messages: boolean;
 }
 
 export async function listWhatsAppConnections(signal?: AbortSignal): Promise<WhatsAppConnection[]> {
@@ -99,12 +101,9 @@ export async function getConversation(
 
 export async function sendChatMessage(
   conversationId: string,
-  body: {
-    message_type: "text" | "template" | "order_confirmation";
-    body: string;
-    template_name?: string | null;
-    order_id?: string | null;
-  },
+  body:
+    | { message_type: "text" | "order_confirmation"; body: string; order_id?: string | null }
+    | { message_type: "template"; template_name: string; template_language: string; template_params: string[] },
   idempotencyKey: string,
 ): Promise<WhatsAppMessage> {
   return api.post<WhatsAppMessage>(`/chat/conversations/${conversationId}/messages`, body, {

@@ -2,14 +2,25 @@
 
 from __future__ import annotations
 
+import io
+import json
+import urllib.error
+import urllib.request
 import uuid
 from datetime import UTC, datetime, timedelta
+from email.message import Message
+from typing import Any
 
 import pytest
 
 from app import create_app
 from app.core.permissions import STORE_SCOPED, Access, Decision, Role
-from app.services.whatsapp import decrypt_token, encrypt_token, is_window_open
+from app.services.whatsapp import (
+    _dispatch_to_meta_cloud_api,
+    decrypt_token,
+    encrypt_token,
+    is_window_open,
+)
 from tests.contract.support import undocumented_routes
 from tests.unit.test_orders_logic import _dummy_config
 
@@ -48,3 +59,117 @@ def test_every_m35_route_is_documented_in_openapi() -> None:
     app = create_app(_dummy_config())
     missing = undocumented_routes(app)
     assert missing == [], f"Undocumented routes: {missing}"
+
+
+TOKEN = "EAAG-test-only-token"
+
+
+def _dispatch(**changes: Any) -> tuple[str | None, str, str | None]:
+    call: dict[str, Any] = {
+        "phone_number_id": "123456789",
+        "access_token": TOKEN,
+        "to_phone": "+96170123456",
+        "message_type": "text",
+        "body": "Hello",
+        "template_name": None,
+    }
+    return _dispatch_to_meta_cloud_api(**{**call, **changes})
+
+
+def _refuse(monkeypatch: pytest.MonkeyPatch, answer: bytes) -> None:
+    def urlopen(req: urllib.request.Request, timeout: int) -> io.BytesIO:
+        raise urllib.error.HTTPError(
+            req.full_url, 400, "Bad Request", Message(), io.BytesIO(answer)
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+
+def test_meta_payload_for_templates_and_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    payloads: list[dict[str, Any]] = []
+
+    def urlopen(req: urllib.request.Request, timeout: int) -> io.BytesIO:
+        assert isinstance(req.data, bytes)
+        payloads.append(json.loads(req.data))
+        return io.BytesIO(b'{"messages": [{"id": "wamid.sent"}]}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    sent = ("wamid.sent", "sent", None)
+    template = {"message_type": "template", "template_name": "order_ready"}
+    assert _dispatch(**template, template_language="ar", template_params=["Rana", "42"]) == sent
+    assert _dispatch(**template) == sent
+    assert _dispatch() == sent
+    assert payloads[0]["template"] == {
+        "name": "order_ready",
+        "language": {"code": "ar"},
+        "components": [
+            {
+                "type": "body",
+                "parameters": [{"type": "text", "text": "Rana"}, {"type": "text", "text": "42"}],
+            }
+        ],
+    }
+    assert payloads[1]["template"] == {"name": "order_ready", "language": {"code": "en_US"}}
+    assert payloads[2] == {
+        "messaging_product": "whatsapp",
+        "to": "96170123456",
+        "type": "text",
+        "text": {"body": "Hello"},
+    }
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        ({"message": "(#131030) Not allowed"}, "(#131030) Not allowed"),
+        (
+            {"message": "Bad parameter", "error_data": {"details": "Wrong count"}},
+            "Bad parameter: Wrong count",
+        ),
+        ({"error_data": {"details": "Wrong count"}}, "Wrong count"),
+        ({"message": "Bad parameter", "error_data": "text"}, "Bad parameter"),
+        ({"message": "No\u0000 \ud800entry"}, "No entry"),
+        ({"message": f"Token {TOKEN} expired"}, "Token [redacted] expired"),
+    ],
+)
+def test_refused_send_keeps_metas_reason(
+    monkeypatch: pytest.MonkeyPatch, error: dict[str, Any], reason: str
+) -> None:
+    _refuse(monkeypatch, json.dumps({"error": error}).encode())
+    assert _dispatch() == (None, "failed", reason)
+
+
+def test_refusal_reason_is_bounded_after_the_token_is_removed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    message = "x" * 390 + TOKEN + "y" * 400
+    _refuse(monkeypatch, json.dumps({"error": {"message": message}}).encode())
+    assert _dispatch() == (None, "failed", "x" * 390 + "[redacted]")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [b"", b"<html>", b"\xff", b"[]", b"1", b'{"error": "x"}', b'{"error": {"message": 5}}'],
+)
+def test_unreadable_refusal_falls_back_to_the_http_status(
+    monkeypatch: pytest.MonkeyPatch, answer: bytes
+) -> None:
+    _refuse(monkeypatch, answer)
+    assert _dispatch() == (None, "failed", "HTTP Error 400: Bad Request")
+
+
+def test_token_with_a_line_break_is_not_repeated_in_the_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """http.client quotes the whole header, escaped, when it refuses the value."""
+
+    def urlopen(req: urllib.request.Request, timeout: int) -> io.BytesIO:
+        value = str(req.get_header("Authorization")).encode()
+        raise ValueError(f"Invalid header value {value!r}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    _, status, reason = _dispatch(access_token="EAAGfirst\nsecondhalf")
+    assert status == "failed"
+    assert reason is not None
+    assert "EAAGfirst" not in reason
+    assert "secondhalf" not in reason

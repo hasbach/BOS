@@ -9,11 +9,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import secrets
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -31,6 +33,9 @@ from app.services.orders import OrderConflict, OutOfScope
 WINDOW_HOURS = 24
 COEXISTENCE_STATUSES = frozenset({"pending", "eligible", "not_eligible", "connected"})
 MESSAGE_TYPES = frozenset({"text", "template", "order_confirmation"})
+DEFAULT_TEMPLATE_LANGUAGE = "en_US"
+MESSAGE_PAGE_SIZE = 200
+MAX_REASON_LENGTH = 400
 
 
 @dataclass(frozen=True)
@@ -133,15 +138,18 @@ def upsert_connection(
     actor: Actor,
     *,
     store_id: uuid.UUID,
-    phone_number_id: str | None,
-    waba_id: str | None,
-    display_phone: str | None,
+    identifiers: Mapping[str, str | None],
     access_token: str | None,
     webhook_verify_token: str | None,
     coexistence_status: str,
     is_active: bool,
     secret_key: str,
 ) -> dict[str, Any]:
+    """Create or update a store's connection; what the caller leaves out keeps its value.
+
+    ``identifiers`` holds only the sent ones of ``phone_number_id``, ``waba_id`` and
+    ``display_phone``; None clears the value. A token that is None is kept.
+    """
     store = db.execute(
         text("SELECT id, name, whatsapp_e164 AS whatsapp_number FROM stores WHERE id = :id"),
         {"id": store_id},
@@ -151,12 +159,21 @@ def upsert_connection(
 
     existing = db.execute(
         text(
-            "SELECT id, access_token_encrypted, webhook_verify_token "
-            "FROM whatsapp_connections WHERE store_id = :sid"
+            "SELECT id, phone_number_id, waba_id, display_phone, access_token_encrypted, "
+            "webhook_verify_token FROM whatsapp_connections WHERE store_id = :sid FOR UPDATE"
         ),
         {"sid": store_id},
     ).one_or_none()
 
+    def _sent_or_stored(name: str) -> str | None:
+        value: str | None = (
+            identifiers[name] if name in identifiers else getattr(existing, name, None)
+        )
+        return value
+
+    phone_number_id = _sent_or_stored("phone_number_id")
+    waba_id = _sent_or_stored("waba_id")
+    display_phone = _sent_or_stored("display_phone") or store.whatsapp_number
     sealed = (
         encrypt_token(access_token, secret_key)
         if access_token
@@ -164,7 +181,7 @@ def upsert_connection(
     )
     verify = (
         webhook_verify_token
-        if webhook_verify_token is not None
+        if webhook_verify_token
         else (existing.webhook_verify_token if existing else None)
     )
     conn_id = existing.id if existing else uuid.uuid4()
@@ -181,7 +198,7 @@ def upsert_connection(
                 "id": conn_id,
                 "pnid": phone_number_id,
                 "waba": waba_id,
-                "dphone": display_phone or store.whatsapp_number,
+                "dphone": display_phone,
                 "tok": sealed,
                 "vtok": verify,
                 "status": coexistence_status,
@@ -202,7 +219,7 @@ def upsert_connection(
                 "sid": store_id,
                 "pnid": phone_number_id,
                 "waba": waba_id,
-                "dphone": display_phone or store.whatsapp_number,
+                "dphone": display_phone,
                 "tok": sealed,
                 "vtok": verify,
                 "status": coexistence_status,
@@ -229,7 +246,7 @@ def upsert_connection(
         "id": str(conn_id),
         "store_id": str(store_id),
         "store_name": store.name,
-        "display_phone": display_phone or store.whatsapp_number,
+        "display_phone": display_phone,
         "phone_number_id": phone_number_id,
         "waba_id": waba_id,
         "coexistence_status": coexistence_status,
@@ -371,17 +388,19 @@ def get_conversation(db: Session, access: Access, conversation_id: uuid.UUID) ->
             ),
             {"id": conversation_id},
         )
+    # The newest page, plus one row that only tells whether there are older messages.
     msgs = db.execute(
         text(
             "SELECT m.*, u.name AS sender_name "
             "FROM whatsapp_messages m "
             "LEFT JOIN users u ON u.id = m.sent_by_user_id "
-            "WHERE m.conversation_id = :cid ORDER BY m.created_at ASC LIMIT 200"
+            "WHERE m.conversation_id = :cid ORDER BY m.created_at DESC, m.id DESC LIMIT :limit"
         ),
-        {"cid": conversation_id},
-    )
+        {"cid": conversation_id, "limit": MESSAGE_PAGE_SIZE + 1},
+    ).all()
     summary = _conv_summary(row)
     summary["unread_count"] = 0
+    summary["has_older_messages"] = len(msgs) > MESSAGE_PAGE_SIZE
     summary["messages"] = [
         {
             "id": str(m.id),
@@ -396,9 +415,36 @@ def get_conversation(db: Session, access: Access, conversation_id: uuid.UUID) ->
             "sender_name": m.sender_name,
             "created_at": m.created_at.isoformat(),
         }
-        for m in msgs
+        for m in reversed(msgs[:MESSAGE_PAGE_SIZE])
     ]
     return summary
+
+
+def _clean(value: object) -> str:
+    """Trimmed text from an outside payload that PostgreSQL can store; "" if it is not text."""
+    if not isinstance(value, str):
+        return ""
+    return value.encode("utf-8", "ignore").decode("utf-8").replace("\x00", "").strip()
+
+
+def _error_details(error: dict[str, Any]) -> str:
+    data = error.get("error_data")
+    return _clean(data.get("details")) if isinstance(data, dict) else ""
+
+
+def _refusal_reason(exc: Exception) -> str:
+    """Meta's own reason for refusing a send, or the text of the exception itself."""
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            answer = json.loads(exc.read(65536))
+        except (OSError, ValueError, http.client.HTTPException):
+            answer = None
+        error = answer.get("error") if isinstance(answer, dict) else None
+        if isinstance(error, dict):
+            reason = ": ".join(filter(None, (_clean(error.get("message")), _error_details(error))))
+            if reason:
+                return reason
+    return str(exc)
 
 
 def _dispatch_to_meta_cloud_api(
@@ -409,17 +455,30 @@ def _dispatch_to_meta_cloud_api(
     message_type: str,
     body: str,
     template_name: str | None,
+    template_language: str = DEFAULT_TEMPLATE_LANGUAGE,
+    template_params: Sequence[str] = (),
 ) -> tuple[str | None, str, str | None]:
     """Send via official Meta Graph API. Returns (external_id, delivery_status, error_message)."""
     digits = "".join(ch for ch in to_phone if ch.isdigit())
     url = f"https://graph.facebook.com/v21.0/{phone_number_id}/messages"
     payload: dict[str, Any]
     if message_type == "template" and template_name:
+        template: dict[str, Any] = {
+            "name": template_name,
+            "language": {"code": template_language},
+        }
+        if template_params:
+            template["components"] = [
+                {
+                    "type": "body",
+                    "parameters": [{"type": "text", "text": param} for param in template_params],
+                }
+            ]
         payload = {
             "messaging_product": "whatsapp",
             "to": digits,
             "type": "template",
-            "template": {"name": template_name, "language": {"code": "en_US"}},
+            "template": template,
         }
     else:
         payload = {
@@ -444,7 +503,11 @@ def _dispatch_to_meta_cloud_api(
             ext_id = msgs[0].get("id") if msgs and isinstance(msgs[0], dict) else None
             return ext_id, "sent", None
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-        return None, "failed", str(exc)[:400]
+        reason = _refusal_reason(exc)
+        # Piece by piece: http.client quotes a refused header with its line breaks escaped.
+        for piece in access_token.split():
+            reason = reason.replace(piece, "[redacted]")
+        return None, "failed", reason[:MAX_REASON_LENGTH]
 
 
 def send_message(
@@ -456,6 +519,8 @@ def send_message(
     message_type: str,
     body: str,
     template_name: str | None = None,
+    template_language: str = DEFAULT_TEMPLATE_LANGUAGE,
+    template_params: Sequence[str] = (),
     order_id: uuid.UUID | None = None,
     secret_key: str,
     allow_sandbox: bool = False,
@@ -504,6 +569,8 @@ def send_message(
             message_type=message_type,
             body=body,
             template_name=template_name,
+            template_language=template_language,
+            template_params=template_params,
         )
     else:
         raise OrderConflict("whatsapp_not_connected", "The WhatsApp connection is incomplete")
@@ -631,8 +698,10 @@ def record_inbound_message(
         text(
             "INSERT INTO whatsapp_messages "
             "(id, tenant_id, conversation_id, direction, message_type, body, "
-            "external_message_id, delivery_status) "
-            "VALUES (:id, :tid, :cid, 'inbound', 'text', :body, :ext, 'received')"
+            "external_message_id, delivery_status, created_at) "
+            # Not now(): the messages of one webhook share a transaction and must keep order.
+            "VALUES (:id, :tid, :cid, 'inbound', 'text', :body, :ext, 'received', "
+            "clock_timestamp())"
         ),
         {
             "id": mid,
@@ -645,16 +714,26 @@ def record_inbound_message(
     return {"id": str(mid), "conversation_id": str(conv_id), "duplicate": False}
 
 
+def _objects(value: object) -> list[dict[str, Any]]:
+    """The JSON objects in a payload list; anything malformed is left out."""
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def _status_reason(status: dict[str, Any]) -> str | None:
+    """Why Meta reports a message as failed, from the first of its ``errors``."""
+    errors = status.get("errors")
+    for error in _objects(errors[:1] if isinstance(errors, list) else None):
+        reason = _error_details(error) or _clean(error.get("message")) or _clean(error.get("title"))
+        return reason[:MAX_REASON_LENGTH] or None
+    return None
+
+
 def process_webhook_payload(engine: Engine, payload: dict[str, Any]) -> int:
     """Process an official Meta Cloud API webhook payload idempotently across entries."""
     processed = 0
     conn_cache: dict[str, tuple[uuid.UUID, uuid.UUID] | None] = {}
-    for entry in payload.get("entry") or []:
-        if not isinstance(entry, dict):
-            continue
-        for change in entry.get("changes") or []:
-            if not isinstance(change, dict):
-                continue
+    for entry in _objects(payload.get("entry")):
+        for change in _objects(entry.get("changes")):
             value = change.get("value")
             if not isinstance(value, dict):
                 continue
@@ -678,22 +757,20 @@ def process_webhook_payload(engine: Engine, payload: dict[str, Any]) -> int:
             tenant_id, store_id = cached
 
             contacts = {
-                c.get("wa_id"): (c.get("profile") or {}).get("name")
-                for c in (value.get("contacts") or [])
-                if isinstance(c, dict)
+                _clean(c.get("wa_id")): _clean(c["profile"].get("name")) or None
+                for c in _objects(value.get("contacts"))
+                if isinstance(c.get("profile"), dict)
             }
 
             with tenant_transaction(engine, tenant_id) as db:
-                for msg in value.get("messages") or []:
-                    if not isinstance(msg, dict):
-                        continue
+                for msg in _objects(value.get("messages")):
                     sender = str(msg.get("from") or "")
                     ext_id = str(msg.get("id") or "") or None
                     raw_text_obj = msg.get("text")
                     text_obj: dict[str, Any] = (
                         raw_text_obj if isinstance(raw_text_obj, dict) else {}
                     )
-                    body = str(text_obj.get("body") or "[media]").strip() or "[media]"
+                    body = _clean(text_obj.get("body")) or "[media]"
                     if sender:
                         record_inbound_message(
                             db,
@@ -707,30 +784,34 @@ def process_webhook_payload(engine: Engine, payload: dict[str, Any]) -> int:
                         processed += 1
 
                 status_by_ext: dict[str, str] = {}
-                for st in value.get("statuses") or []:
-                    if not isinstance(st, dict):
-                        continue
-                    ext_id = st.get("id")
+                reason_by_ext: dict[str, str] = {}
+                for st in _objects(value.get("statuses")):
+                    ext_id = _clean(st.get("id"))
                     status = st.get("status")
-                    if isinstance(ext_id, str) and status in (
+                    if ext_id and status in (
                         "sent",
                         "delivered",
                         "read",
                         "failed",
                     ):
                         status_by_ext[ext_id] = status
+                        reason = _status_reason(st) if status == "failed" else None
+                        if reason:
+                            reason_by_ext[ext_id] = reason
                 if status_by_ext:
                     db.execute(
                         text(
                             "UPDATE whatsapp_messages AS m "
-                            "SET delivery_status = v.st "
-                            "FROM unnest(CAST(:exts AS text[]), CAST(:sts AS text[])) "
-                            "AS v(ext, st) "
+                            "SET delivery_status = v.st, "
+                            "error_message = coalesce(v.reason, m.error_message) "
+                            "FROM unnest(CAST(:exts AS text[]), CAST(:sts AS text[]), "
+                            "CAST(:reasons AS text[])) AS v(ext, st, reason) "
                             "WHERE m.external_message_id = v.ext"
                         ),
                         {
                             "exts": list(status_by_ext.keys()),
                             "sts": list(status_by_ext.values()),
+                            "reasons": [reason_by_ext.get(ext) for ext in status_by_ext],
                         },
                     )
     return processed

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
 
 import { AppBar } from "@/components/AppBar";
@@ -28,6 +28,7 @@ import type {
   WhatsAppConnection,
   WhatsAppConversationDetail,
   WhatsAppConversationSummary,
+  WhatsAppMessage,
 } from "@/lib/chat";
 import { errorMessage } from "@/lib/errors";
 import { whatsAppUrl } from "@/lib/orders";
@@ -42,6 +43,78 @@ const STATUSES: CoexistenceStatus[] = ["pending", "eligible", "not_eligible", "c
 
 function isAbortError(err: unknown): boolean {
   return (err instanceof DOMException || err instanceof Error) && err.name === "AbortError";
+}
+
+const LANGUAGES = [
+  { code: "en_US", label: "languages.enUS" },
+  { code: "en", label: "languages.en" },
+  { code: "ar", label: "languages.ar" },
+] as const;
+const MAX_TEMPLATE_PARAMS = 10;
+const MAX_PARAM_LENGTH = 1024;
+const LIST_POLL_MS = 15_000;
+const THREAD_POLL_MS = 5_000;
+
+/**
+ * Runs `poll` every `intervalMs` while `target` is set and the page is visible, and at once on becoming
+ * visible again. Never two at a time. A failure is silent: what is on screen stays until the next try.
+ */
+function usePolling(
+  target: string | null,
+  intervalMs: number,
+  poll: (target: string, signal: AbortSignal) => Promise<void>,
+  dueNow?: () => boolean,
+) {
+  const runPoll = useEffectEvent(poll);
+  const isDueNow = useEffectEvent(() => dueNow?.() ?? false);
+
+  useEffect(() => {
+    if (target === null) return;
+    const controller = new AbortController();
+    let inFlight = false;
+    const tick = async () => {
+      if (inFlight || document.visibilityState !== "visible") return;
+      inFlight = true;
+      try {
+        await runPoll(target, controller.signal);
+      } catch {
+        // Background refresh only; the person did not ask for it.
+      } finally {
+        inFlight = false;
+      }
+    };
+    const timer = setInterval(() => void tick(), intervalMs);
+    const onVisibility = () => void tick();
+    document.addEventListener("visibilitychange", onVisibility);
+    if (isDueNow()) void tick();
+    return () => {
+      controller.abort();
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [target, intervalMs]);
+}
+
+function MessageBubble({ message }: { message: WhatsAppMessage }) {
+  const t = useTranslations("chat");
+  const failed = message.delivery_status === "failed";
+  return (
+    <div
+      data-message-id={message.id}
+      className={`${styles.bubble} ${message.direction === "inbound" ? styles.bubbleIn : styles.bubbleOut}`}
+    >
+      <div dir="auto">{message.body}</div>
+      <div className={styles.meta} style={{ marginTop: 4 }}>
+        {message.template_name ? <bdi>[{message.template_name}] · </bdi> : null}
+        <span className={failed ? styles.failed : undefined}>{t(`delivery.${message.delivery_status}`)}</span>
+      </div>
+      {failed && message.error_message ? (
+        <div className={`${styles.meta} ${styles.failed}`} dir="auto">
+          {message.error_message}
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSummary[]> } = {}) {
@@ -73,7 +146,9 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
 
   // Composer state
   const [replyText, setReplyText] = useState("");
-  const [templateName, setTemplateName] = useState("order_update");
+  const [templateName, setTemplateName] = useState("");
+  const [templateLanguage, setTemplateLanguage] = useState<string>(LANGUAGES[0].code);
+  const [templateValues, setTemplateValues] = useState("");
   const [simText, setSimText] = useState("");
 
   // Connection editor state
@@ -83,9 +158,120 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
   const [accessToken, setAccessToken] = useState("");
   const [verifyToken, setVerifyToken] = useState("");
   const [coexStatus, setCoexStatus] = useState<CoexistenceStatus>("pending");
+  const [connectionsReady, setConnectionsReady] = useState(false);
 
   const effectiveNewStoreId = newStoreId || stores[0]?.id || "";
   const effectiveEditStoreId = editStoreId || stores[0]?.id || "";
+
+  const templateParams = templateValues
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const templateError =
+    templateParams.length > MAX_TEMPLATE_PARAMS
+      ? t("tooManyValues", { max: MAX_TEMPLATE_PARAMS })
+      : templateParams.some((value) => value.length > MAX_PARAM_LENGTH)
+        ? t("valueTooLong", { max: MAX_PARAM_LENGTH })
+        : undefined;
+
+  // Answers can arrive late: these say what they may still be applied to.
+  const openRequestRef = useRef(0);
+  const activeIdRef = useRef<string | null>(null);
+  const draftsForRef = useRef<string | null>(null);
+  const threadVersionRef = useRef(0);
+  const listVersionRef = useRef(0);
+  const listStaleRef = useRef(false);
+
+  const showThread = (detail: WhatsAppConversationDetail) => {
+    openRequestRef.current += 1;
+    threadVersionRef.current += 1;
+    activeIdRef.current = detail.id;
+    if (draftsForRef.current !== detail.id) {
+      draftsForRef.current = detail.id;
+      setReplyText("");
+      setTemplateName("");
+      setTemplateLanguage(LANGUAGES[0].code);
+      setTemplateValues("");
+      setSimText("");
+    }
+    setActive(detail);
+  };
+
+  const closeThread = () => {
+    openRequestRef.current += 1;
+    activeIdRef.current = null;
+    listStaleRef.current = true;
+    setActive(null);
+  };
+
+  const applyConversations = (convs: WhatsAppConversationSummary[]) => {
+    listVersionRef.current += 1;
+    setConversations(convs);
+  };
+
+  /** Fetches the thread and the list again after something was added to a conversation. */
+  const refreshAfterChange = async (convId: string, signal: AbortSignal | undefined) => {
+    const [detail, convs] = await Promise.all([getConversation(convId, signal), listConversations(undefined, signal)]);
+    if (signal?.aborted) return;
+    applyConversations(convs);
+    if (activeIdRef.current === convId) {
+      threadVersionRef.current += 1;
+      setActive(detail);
+    }
+  };
+
+  usePolling(
+    !active && tab === "conversations" && !loading ? "list" : null,
+    LIST_POLL_MS,
+    async (_, signal) => {
+      const version = listVersionRef.current;
+      const convs = await listConversations(undefined, signal);
+      if (signal.aborted || version !== listVersionRef.current) return;
+      listStaleRef.current = false;
+      setConversations(convs);
+    },
+    () => listStaleRef.current,
+  );
+
+  usePolling(active?.id ?? null, THREAD_POLL_MS, async (convId, signal) => {
+    const version = threadVersionRef.current;
+    const detail = await getConversation(convId, signal);
+    if (signal.aborted || version !== threadVersionRef.current) return;
+    setActive(detail);
+  });
+
+  const activeId = active?.id ?? null;
+  const newestMessageId = active?.messages[active.messages.length - 1]?.id;
+  const threadRef = useRef<HTMLDivElement>(null);
+  const seenRef = useRef<{ thread: string; message: string | undefined } | null>(null);
+
+  useEffect(() => {
+    if (activeId === null) {
+      seenRef.current = null;
+      return;
+    }
+    const seen = seenRef.current;
+    seenRef.current = { thread: activeId, message: newestMessageId };
+    if (seen?.thread === activeId && seen.message === newestMessageId) return;
+    const bubbles = Array.from(threadRef.current?.querySelectorAll<HTMLElement>("[data-message-id]") ?? []);
+    const newest = bubbles[bubbles.length - 1];
+    if (!newest) return;
+    if (seen?.thread === activeId) {
+      // What was newest is below the screen: the person scrolled up to read, so leave them there.
+      const previous = bubbles.find((bubble) => bubble.dataset.messageId === seen.message);
+      if (previous && previous.getBoundingClientRect().bottom > window.innerHeight) return;
+    }
+    newest.scrollIntoView?.({ block: "nearest" });
+  }, [activeId, newestMessageId]);
+
+  const hydrateForm = useCallback((storeId: string, conns: WhatsAppConnection[]) => {
+    const saved = conns.find((c) => c.store_id === storeId);
+    setPhoneNumberId(saved?.phone_number_id ?? "");
+    setWabaId(saved?.waba_id ?? "");
+    setCoexStatus(saved?.coexistence_status ?? "pending");
+    setAccessToken("");
+    setVerifyToken("");
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -124,7 +310,9 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
         const conns = await listWhatsAppConnections(controller.signal);
         if (controller.signal.aborted) return;
         setConnections(conns);
+        hydrateForm(effectiveEditStoreId, conns);
         connectionsLoadedRef.current = true;
+        setConnectionsReady(true);
         setConnectionsLoading(false);
       } catch (err) {
         if (controller.signal.aborted || isAbortError(err)) return;
@@ -136,15 +324,16 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
     return () => {
       controller.abort();
     };
-  }, [canManage, tab, tErrors]);
+  }, [canManage, tab, tErrors, effectiveEditStoreId, hydrateForm]);
 
   const openThread = async (convId: string) => {
     setBusy(true);
     setBanner(null);
+    const request = ++openRequestRef.current;
     const signal = unmountAbortRef.current?.signal;
     try {
       const detail = await getConversation(convId, signal);
-      if (!signal?.aborted) setActive(detail);
+      if (!signal?.aborted && request === openRequestRef.current) showThread(detail);
     } catch (err) {
       if (!signal?.aborted && !isAbortError(err)) {
         setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
@@ -158,6 +347,7 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
     if (!effectiveNewStoreId || !newPhone.trim()) return;
     setBusy(true);
     setBanner(null);
+    const request = ++openRequestRef.current;
     const signal = unmountAbortRef.current?.signal;
     try {
       const conv = await openConversation({
@@ -167,9 +357,9 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
       });
       setNewPhone("");
       setNewName("");
-      setActive(conv);
+      if (request === openRequestRef.current) showThread(conv);
       const convs = await listConversations(undefined, signal);
-      if (!signal?.aborted) setConversations(convs);
+      if (!signal?.aborted) applyConversations(convs);
     } catch (err) {
       if (!signal?.aborted && !isAbortError(err)) {
         setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
@@ -180,29 +370,32 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
   };
 
   const handleSend = async (asTemplate: boolean) => {
-    if (!active || !replyText.trim()) return;
+    if (!active) return;
+    if (asTemplate ? !templateName.trim() || templateError : !replyText.trim()) return;
+    const convId = active.id;
     setBusy(true);
     setBanner(null);
+    threadVersionRef.current += 1;
     const signal = unmountAbortRef.current?.signal;
     try {
-      await sendChatMessage(
-        active.id,
-        {
-          message_type: asTemplate ? "template" : "text",
-          body: replyText.trim(),
-          template_name: asTemplate ? templateName.trim() : null,
-        },
+      const sent = await sendChatMessage(
+        convId,
+        asTemplate
+          ? {
+              message_type: "template",
+              template_name: templateName.trim(),
+              template_language: templateLanguage,
+              template_params: templateParams,
+            }
+          : { message_type: "text", body: replyText.trim() },
         crypto.randomUUID(),
       );
-      setReplyText("");
-      const [detail, convs] = await Promise.all([
-        getConversation(active.id, signal),
-        listConversations(undefined, signal),
-      ]);
-      if (!signal?.aborted) {
-        setActive(detail);
-        setConversations(convs);
+      // A failed send keeps what was typed so it can be tried again.
+      if (sent.delivery_status !== "failed" && draftsForRef.current === convId) {
+        if (asTemplate) setTemplateValues("");
+        else setReplyText("");
       }
+      await refreshAfterChange(convId, signal);
     } catch (err) {
       if (!signal?.aborted && !isAbortError(err)) {
         setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
@@ -214,20 +407,15 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
 
   const handleSimulateInbound = async () => {
     if (!active || !simText.trim()) return;
+    const convId = active.id;
     setBusy(true);
     setBanner(null);
+    threadVersionRef.current += 1;
     const signal = unmountAbortRef.current?.signal;
     try {
-      await simulateInboundMessage(active.id, simText.trim());
-      setSimText("");
-      const [detail, convs] = await Promise.all([
-        getConversation(active.id, signal),
-        listConversations(undefined, signal),
-      ]);
-      if (!signal?.aborted) {
-        setActive(detail);
-        setConversations(convs);
-      }
+      await simulateInboundMessage(convId, simText.trim());
+      if (draftsForRef.current === convId) setSimText("");
+      await refreshAfterChange(convId, signal);
     } catch (err) {
       if (!signal?.aborted && !isAbortError(err)) {
         setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
@@ -238,22 +426,33 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
   };
 
   const handleSaveConnection = async (sandbox = false) => {
-    if (!effectiveEditStoreId) return;
+    if (!effectiveEditStoreId || !connectionsReady) return;
     setBusy(true);
     setBanner(null);
     const signal = unmountAbortRef.current?.signal;
     try {
+      const sandboxId = `sandbox-${effectiveEditStoreId.slice(0, 8)}`;
+      // A blank token is left out so the saved one stays.
+      const token = accessToken.trim();
+      const verify = verifyToken.trim() || (sandbox ? "bos-dev-verify" : "");
       await saveWhatsAppConnection({
         store_id: effectiveEditStoreId,
-        phone_number_id: sandbox ? `sandbox-${effectiveEditStoreId.slice(0, 8)}` : phoneNumberId.trim() || null,
+        phone_number_id: sandbox ? sandboxId : phoneNumberId.trim() || null,
         waba_id: sandbox ? "sandbox-waba" : wabaId.trim() || null,
-        access_token: sandbox ? null : accessToken.trim() || null,
-        webhook_verify_token: verifyToken.trim() || "bos-dev-verify",
+        ...(token && !sandbox ? { access_token: token } : {}),
+        ...(verify ? { webhook_verify_token: verify } : {}),
         coexistence_status: sandbox ? "connected" : coexStatus,
         is_active: true,
       });
+      if (sandbox) {
+        setPhoneNumberId(sandboxId);
+        setWabaId("sandbox-waba");
+        setCoexStatus("connected");
+      }
       setAccessToken("");
+      setVerifyToken("");
       setBanner({ tone: "info", text: t("connectionSaved") });
+      // Refreshes the cards only; the form keeps what the person has in it.
       const conns = await listWhatsAppConnections(signal);
       if (!signal?.aborted) {
         setConnections(conns);
@@ -281,7 +480,7 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
         <ScreenBody>
           <div className={styles.stack}>
             <div className={styles.row}>
-              <Button variant="ghost" size="small" onClick={() => setActive(null)}>
+              <Button variant="ghost" size="small" onClick={closeThread}>
                 {t("backToInbox")}
               </Button>
               <Link href={`/sales?${orderParams}`} className={styles.linkBtn}>
@@ -303,53 +502,86 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
             {!active.store_connected ? (
               <Banner tone="warn">
                 {t("notConnected")}{" "}
-                <a href={whatsAppUrl(active.customer_phone, "")} target="_blank" rel="noreferrer">
+                <a
+                  className={styles.fallbackLink}
+                  href={whatsAppUrl(active.customer_phone, "")}
+                  target="_blank"
+                  rel="noreferrer"
+                >
                   {tSales("openWhatsApp")}
                 </a>
               </Banner>
             ) : null}
 
             <Card>
-              <div className={styles.thread}>
+              <div className={styles.thread} ref={threadRef}>
+                {active.has_older_messages ? <p className={styles.olderNote}>{t("olderHidden")}</p> : null}
                 {active.messages.length === 0 ? (
                   <Empty title={t("noConversations")} />
                 ) : (
-                  active.messages.map((m) => (
-                    <div
-                      key={m.id}
-                      className={`${styles.bubble} ${m.direction === "inbound" ? styles.bubbleIn : styles.bubbleOut}`}
-                    >
-                      <div>{m.body}</div>
-                      <div className={styles.meta} style={{ marginTop: 4 }}>
-                        {m.template_name ? `[${m.template_name}] · ` : ""}
-                        {m.delivery_status}
-                      </div>
-                    </div>
-                  ))
+                  active.messages.map((m) => <MessageBubble key={m.id} message={m} />)
                 )}
               </div>
             </Card>
 
             <Card>
               <div className={styles.stack}>
-                {!active.window_open ? (
-                  <Field
-                    label={t("templateName")}
-                    value={templateName}
-                    onChange={(e) => setTemplateName(e.target.value)}
-                  />
-                ) : null}
-                <Field
-                  label={t("messagePlaceholder")}
-                  value={replyText}
-                  onChange={(e) => setReplyText(e.target.value)}
-                />
-                <Button
-                  onClick={() => void handleSend(!active.window_open)}
-                  disabled={busy || !replyText.trim() || !active.store_connected}
-                >
-                  {active.window_open ? t("send") : t("sendTemplate")}
-                </Button>
+                {active.window_open ? (
+                  <>
+                    <Field
+                      label={t("messagePlaceholder")}
+                      value={replyText}
+                      onChange={(e) => setReplyText(e.target.value)}
+                    />
+                    <Button
+                      onClick={() => void handleSend(false)}
+                      disabled={busy || !replyText.trim() || !active.store_connected}
+                    >
+                      {t("send")}
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <Field
+                      label={t("templateName")}
+                      value={templateName}
+                      onChange={(e) => setTemplateName(e.target.value)}
+                    />
+                    <div className={styles.labelled}>
+                      <label htmlFor="template-language" className={styles.label}>
+                        {t("templateLanguage")}
+                      </label>
+                      <select
+                        id="template-language"
+                        className={styles.select}
+                        value={templateLanguage}
+                        onChange={(e) => setTemplateLanguage(e.target.value)}
+                      >
+                        {LANGUAGES.map((language) => (
+                          <option key={language.code} value={language.code}>
+                            {t(language.label)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <Field
+                      multiline
+                      rows={3}
+                      dir="auto"
+                      label={t("templateValues")}
+                      helper={t("templateValuesHint")}
+                      error={templateError}
+                      value={templateValues}
+                      onChange={(e) => setTemplateValues(e.target.value)}
+                    />
+                    <Button
+                      onClick={() => void handleSend(true)}
+                      disabled={busy || !templateName.trim() || !!templateError || !active.store_connected}
+                    >
+                      {t("sendTemplate")}
+                    </Button>
+                  </>
+                )}
               </div>
             </Card>
 
@@ -455,6 +687,7 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
                     >
                       <div className={styles.row}>
                         <strong>{c.customer_name || c.customer_phone}</strong>
+                        {c.unread_count > 0 ? <Chip tone="info">{t("unread", { count: c.unread_count })}</Chip> : null}
                         <Chip tone={c.window_open ? "ok" : "warn"}>
                           {c.window_open ? t("windowOpen") : t("windowExpired")}
                         </Chip>
@@ -492,12 +725,15 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
               ))}
 
               <Card>
-                <div className={styles.stack}>
+                <fieldset className={`${styles.stack} ${styles.fieldset}`} disabled={!connectionsReady || busy}>
                   <select
                     aria-label={tSales("sourceStore")}
                     className={styles.select}
                     value={effectiveEditStoreId}
-                    onChange={(e) => setEditStoreId(e.target.value)}
+                    onChange={(e) => {
+                      setEditStoreId(e.target.value);
+                      hydrateForm(e.target.value, connections);
+                    }}
                   >
                     {stores.map((s) => (
                       <option key={s.id} value={s.id}>
@@ -534,15 +770,15 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
                     value={verifyToken}
                     onChange={(e) => setVerifyToken(e.target.value)}
                   />
-                  <Button onClick={() => void handleSaveConnection(false)} disabled={busy}>
+                  <Button onClick={() => void handleSaveConnection(false)}>
                     {t("saveConnection")}
                   </Button>
                   {process.env.NODE_ENV === "development" && (
-                    <Button variant="ghost" onClick={() => void handleSaveConnection(true)} disabled={busy}>
+                    <Button variant="ghost" onClick={() => void handleSaveConnection(true)}>
                       {t("enableSandbox")}
                     </Button>
                   )}
-                </div>
+                </fieldset>
               </Card>
             </>
           ) : null}

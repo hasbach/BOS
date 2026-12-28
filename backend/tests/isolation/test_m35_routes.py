@@ -7,15 +7,18 @@ import json
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from flask import Flask
 from flask.testing import FlaskClient
+from sqlalchemy import Connection, Engine, text
 
 from app.config import Config
+from app.core.db import engine_of
 from app.services import whatsapp
-from tests.dbsupport import TwoTenants
+from tests.dbsupport import TwoTenants, World, insert
 from tests.isolation.coverage import covers
 
 CONNS = "/api/v1/chat/connections"
@@ -206,3 +209,262 @@ def test_inbox_receives_signed_messages_and_replays_once(
         ("inbound", "Hello"),
         ("outbound", outbound["body"]),
     ]
+
+
+# ---- Newest messages, templates, partial connection saves and failure reasons -------------------
+
+
+def _connect(owner: FlaskClient, world: World, **changes: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {"store_id": str(world.store_id), "coexistence_status": "connected"}
+    result = owner.put(CONNS, headers=CSRF, json={**body, **changes})
+    assert result.status_code == 200, result.get_json()
+    saved: dict[str, Any] = result.get_json()
+    return saved
+
+
+def _start_chat(owner: FlaskClient, world: World) -> dict[str, Any]:
+    result = owner.post(
+        CONVS,
+        headers=CSRF,
+        json={"store_id": str(world.store_id), "customer_phone": "+96170123456"},
+    )
+    assert result.status_code == 201, result.get_json()
+    chat: dict[str, Any] = result.get_json()
+    return chat
+
+
+def _webhook(app: Flask, value: dict[str, Any]) -> int:
+    metadata = {"metadata": {"phone_number_id": "123456789"}}
+    return whatsapp.process_webhook_payload(
+        engine_of(app), {"entry": [{"changes": [{"value": {**metadata, **value}}]}]}
+    )
+
+
+def test_conversation_returns_the_newest_200_messages_in_order(
+    user_client: Callable[[uuid.UUID, uuid.UUID], FlaskClient],
+    fresh_staffed_tenants: TwoTenants,
+    owner_engine: Engine,
+) -> None:
+    a = fresh_staffed_tenants.a
+    owner = user_client(a.user_id, a.tenant_id)
+    chat = _start_chat(owner, a)
+    assert (chat["messages"], chat["has_older_messages"]) == ([], False)
+    start = datetime(2026, 11, 30, tzinfo=UTC)
+
+    def add(conn: Connection, number: int, minute: int) -> None:
+        # Ids run against the insertion order, so only the id can explain the order of a tie.
+        insert(
+            conn,
+            "whatsapp_messages",
+            id=uuid.UUID(int=1000 - number),
+            tenant_id=a.tenant_id,
+            conversation_id=uuid.UUID(chat["id"]),
+            direction="inbound",
+            body=f"m{number}",
+            delivery_status="received",
+            created_at=start + timedelta(minutes=minute),
+        )
+
+    with owner_engine.begin() as conn:
+        for number in range(200):
+            add(conn, number, number)
+    url = f"{CONVS}/{chat['id']}"
+    full = owner.get(url).get_json()
+    assert [m["body"] for m in full["messages"]] == [f"m{n}" for n in range(200)]
+    assert full["has_older_messages"] is False
+
+    with owner_engine.begin() as conn:
+        add(conn, 200, 200)
+        add(conn, 201, 200)
+    expected = [f"m{n}" for n in range(2, 200)] + ["m201", "m200"]
+    for page in (owner.get(url).get_json(), _start_chat(owner, a)):
+        assert [m["body"] for m in page["messages"]] == expected
+        assert page["has_older_messages"] is True
+
+
+def test_messages_of_one_webhook_keep_their_order(
+    app: Flask,
+    user_client: Callable[[uuid.UUID, uuid.UUID], FlaskClient],
+    fresh_staffed_tenants: TwoTenants,
+) -> None:
+    a = fresh_staffed_tenants.a
+    owner = user_client(a.user_id, a.tenant_id)
+    _connect(owner, a, phone_number_id="123456789")
+    bodies = [f"line {n}" for n in range(12)]
+    messages = [
+        {"from": "96170123456", "id": f"wamid.{n}", "text": {"body": body}}
+        for n, body in enumerate(bodies)
+    ]
+    assert _webhook(app, {"messages": messages}) == 12
+    assert [m["body"] for m in _start_chat(owner, a)["messages"]] == bodies
+
+
+def test_template_send_stores_what_the_customer_receives(
+    user_client: Callable[[uuid.UUID, uuid.UUID], FlaskClient],
+    fresh_staffed_tenants: TwoTenants,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def dispatch(**call: Any) -> tuple[str, str, None]:
+        calls.append(call)
+        return f"wamid.{len(calls)}", "sent", None
+
+    monkeypatch.setattr(whatsapp, "_dispatch_to_meta_cloud_api", dispatch)
+    a = fresh_staffed_tenants.a
+    owner = user_client(a.user_id, a.tenant_id)
+    _connect(owner, a, phone_number_id="123456789", access_token="test-token")
+    url = f"{CONVS}/{_start_chat(owner, a)['id']}"
+    template = {"message_type": "template", "template_name": "order_ready"}
+
+    def send(**changes: Any) -> Any:
+        return owner.post(f"{url}/messages", headers=CSRF, json={**template, **changes})
+
+    plain = send(body="Never delivered")
+    assert plain.status_code == 201, plain.get_json()
+    assert plain.get_json()["body"] == "order_ready"
+    assert (calls[0]["template_language"], calls[0]["template_params"]) == ("en_US", [])
+
+    filled = send(template_language="ar", template_params=[" Rana ", "42"])
+    assert filled.status_code == 201, filled.get_json()
+    assert filled.get_json()["body"] == "Rana\n42"
+    assert (calls[1]["template_language"], calls[1]["template_params"]) == ("ar", ["Rana", "42"])
+    chat = owner.get(url).get_json()
+    assert [m["body"] for m in chat["messages"]] == ["order_ready", "Rana\n42"]
+    assert chat["last_message_preview"] == "Rana\n42"
+    # 4096 characters once joined with three line breaks: the most the column holds.
+    assert send(template_params=["x" * 1024] * 3 + ["x" * 1021]).status_code == 201
+
+    bad_params: list[Any] = [
+        "Rana",
+        {"1": "Rana"},
+        ["x"] * 11,
+        ["Rana", "  "],
+        [42],
+        ["two\nlines"],
+        ["a\tb"],
+        ["x" * 1025],
+        ["x" * 1024] * 3 + ["x" * 1022],
+    ]
+    for params in bad_params:
+        refused = send(template_params=params)
+        assert refused.status_code == 400, params
+        assert refused.get_json()["error"]["fields"] == {"template_params": "invalid"}
+    for language in ("", "EN", "en-US", "en_us", "english", "en_US\n", 5):
+        refused = send(template_language=language)
+        assert refused.status_code == 400, language
+        assert refused.get_json()["error"]["fields"] == {"template_language": "invalid"}
+    assert send(template_name=" ").get_json()["error"]["fields"] == {"template_name": "required"}
+    assert send(message_type="text").get_json()["error"]["fields"] == {"body": "required"}
+    assert len(calls) == 3
+
+
+def test_partial_connection_save_keeps_what_was_not_sent(
+    user_client: Callable[[uuid.UUID, uuid.UUID], FlaskClient],
+    fresh_staffed_tenants: TwoTenants,
+    owner_engine: Engine,
+) -> None:
+    a = fresh_staffed_tenants.a
+    owner = user_client(a.user_id, a.tenant_id)
+    store_number = "+96170999888"
+    with owner_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE stores SET whatsapp_e164 = :number WHERE id = :sid"),
+            {"number": store_number, "sid": a.store_id},
+        )
+
+    def stored() -> tuple[Any, ...]:
+        with owner_engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    "SELECT phone_number_id, waba_id, display_phone, access_token_encrypted, "
+                    "webhook_verify_token FROM whatsapp_connections WHERE store_id = :sid"
+                ),
+                {"sid": a.store_id},
+            ).one()
+            return tuple(row)
+
+    values = {"phone_number_id": "123456789", "waba_id": "waba-1", "display_phone": "+9611234567"}
+    secrets = {"access_token": "test-token", "webhook_verify_token": "test-verify"}
+    first = _connect(owner, a, **values, **secrets)
+    before = stored()
+    assert before[:3] == tuple(values.values())
+
+    for unsent in ({}, dict.fromkeys(secrets), dict.fromkeys(secrets, "  ")):
+        assert _connect(owner, a, **unsent) == first
+        assert stored() == before
+
+    assert _connect(owner, a, waba_id="waba-2") == {**first, "waba_id": "waba-2"}
+    assert stored() == (before[0], "waba-2", *before[2:])
+
+    for blank in (None, " "):
+        _connect(owner, a, **values)
+        cleared = _connect(owner, a, **dict.fromkeys(values, blank))
+        assert (cleared["phone_number_id"], cleared["waba_id"]) == (None, None)
+        assert cleared["display_phone"] == store_number
+        assert (cleared["has_token"], cleared["has_verify_token"]) == (True, True)
+        assert stored() == (None, None, store_number, *before[3:])
+        assert "test-token" not in str(cleared)
+        assert "test-verify" not in str(cleared)
+
+
+def test_failed_status_webhook_stores_the_reason(
+    app: Flask,
+    user_client: Callable[[uuid.UUID, uuid.UUID], FlaskClient],
+    fresh_staffed_tenants: TwoTenants,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        whatsapp, "_dispatch_to_meta_cloud_api", lambda **_: ("wamid.out", "sent", None)
+    )
+    a = fresh_staffed_tenants.a
+    owner = user_client(a.user_id, a.tenant_id)
+    _connect(owner, a, phone_number_id="123456789", access_token="test-token")
+    url = f"{CONVS}/{_start_chat(owner, a)['id']}"
+    sent = owner.post(
+        f"{url}/messages",
+        headers=CSRF,
+        json={"message_type": "template", "template_name": "order_ready", "body": "x"},
+    )
+    assert sent.status_code == 201, sent.get_json()
+
+    def report(status: str, **fields: Any) -> tuple[str, str | None]:
+        _webhook(app, {"statuses": [{"id": "wamid.out", "status": status, **fields}]})
+        message = owner.get(url).get_json()["messages"][0]
+        return message["delivery_status"], message["error_message"]
+
+    malformed: list[Any] = [None, 5, "x", {}, [], [None], ["x"], [{}], [{"error_data": "x"}]]
+    malformed += [[{"message": 5, "title": ["x"]}], [{"error_data": {"details": " "}}]]
+    for errors in malformed:
+        assert report("failed", errors=errors) == ("failed", None)
+
+    error: dict[str, Any] = {"title": "Undeliverable"}
+    assert report("failed", errors=[error]) == ("failed", "Undeliverable")
+    error["message"] = "Message undeliverable"
+    assert report("failed", errors=[error]) == ("failed", "Message undeliverable")
+    error["error_data"] = {"details": "Not a WhatsApp number\u0000"}
+    assert report("failed", errors=[error]) == ("failed", "Not a WhatsApp number")
+    assert report("failed") == ("failed", "Not a WhatsApp number")
+    assert report("failed", errors=[{"title": "x" * 900}]) == ("failed", "x" * 400)
+    assert report("delivered") == ("delivered", "x" * 400)
+
+
+def test_malformed_webhook_payloads_do_not_raise(
+    app: Flask,
+    user_client: Callable[[uuid.UUID, uuid.UUID], FlaskClient],
+    fresh_staffed_tenants: TwoTenants,
+) -> None:
+    a = fresh_staffed_tenants.a
+    _connect(user_client(a.user_id, a.tenant_id), a, phone_number_id="123456789")
+    engine = engine_of(app)
+    values: list[Any] = [5, "x", True, {"a": 1}, [None, 5, "x", [], {}], [[{}]]]
+    for junk in values:
+        assert whatsapp.process_webhook_payload(engine, {"entry": junk}) == 0
+        assert whatsapp.process_webhook_payload(engine, {"entry": [{"changes": junk}]}) == 0
+        assert _webhook(app, {"contacts": junk, "messages": junk, "statuses": junk}) == 0
+        contact = {"wa_id": junk, "profile": junk}
+        status = {"id": junk, "status": junk, "errors": junk}
+        assert _webhook(app, {"contacts": [contact], "statuses": [status]}) == 0
+        named = {"wa_id": "96170123456", "profile": {"name": junk}}
+        message = {"from": "96170123456", "text": {"body": junk}}
+        assert _webhook(app, {"contacts": [named], "messages": [message]}) == 1
