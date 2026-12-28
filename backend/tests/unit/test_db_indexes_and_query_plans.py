@@ -36,11 +36,11 @@ def test_migration_0007_revision_chain_and_sql() -> None:
     assert m0007.revision == "0007"
     assert m0007.down_revision == m0006.revision == "0006"
 
-    # Full chain 0001 -> 0007 is contiguous.
+    # Full chain 0001 -> 0008 is contiguous.
     files = sorted(p.name for p in MIGRATIONS_DIR.glob("000*.py"))
     mods = [_load_migration(f) for f in files]
     revisions = [m.revision for m in mods]
-    assert revisions == ["0001", "0002", "0003", "0004", "0005", "0006", "0007"]
+    assert revisions == ["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008"]
     for prev, curr in itertools.pairwise(mods):
         assert curr.down_revision == prev.revision
 
@@ -63,7 +63,7 @@ def test_migration_0007_revision_chain_and_sql() -> None:
 
     # Verify every referenced table in 0007 was created in 0001..0006.
     created_tables: set[str] = set()
-    for fname in files[:-1]:
+    for fname in files[: files.index("0007_performance_indexes.py")]:
         source = (MIGRATIONS_DIR / fname).read_text(encoding="utf-8")
         created_tables.update(re.findall(r"CREATE TABLE\s+([a-z_][a-z0-9_]*)", source))
 

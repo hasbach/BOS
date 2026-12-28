@@ -23,8 +23,10 @@ test, every business in the database must pass ``app.services.inventory.integrit
 
 from __future__ import annotations
 
+import socket
 import uuid
 from collections.abc import Callable, Iterator
+from typing import Any
 
 import pytest
 from alembic import command
@@ -49,6 +51,19 @@ from tests.dbsupport import (
 
 # A test that leaves a transaction open must fail quickly, not hang the whole run.
 _TIMEOUTS = {"options": "-c lock_timeout=5000 -c statement_timeout=30000"}
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Python code under test may connect to this computer only (the database driver is C)."""
+    connect = socket.create_connection
+
+    def local_only(address: tuple[str, int], *args: Any, **kwargs: Any) -> socket.socket:
+        if address[0] not in ("localhost", "127.0.0.1", "::1"):
+            raise OSError("tests may not use the network")
+        return connect(address, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "create_connection", local_only)
 
 
 @pytest.fixture(scope="session")

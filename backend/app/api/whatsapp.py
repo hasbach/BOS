@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hmac
+import logging
+import os
 import re
 import uuid
 from collections.abc import Iterator
@@ -10,9 +12,10 @@ from contextlib import contextmanager
 from functools import partial
 from typing import Any
 
-from flask import Blueprint, Response, current_app, jsonify, request
+from flask import Blueprint, Response, current_app, jsonify, request, send_file
 from flask.typing import ResponseReturnValue
 from sqlalchemy import text
+from werkzeug.exceptions import RequestedRangeNotSatisfiable
 
 from app.api.common import client_ip, json_body, require_record, validation_failed
 from app.core.db import engine_of
@@ -26,8 +29,9 @@ from app.core.request_context import (
     on_commit,
     request_db,
 )
+from app.core.storage import StorageError, storage_for
 from app.errors import ApiError
-from app.services import whatsapp
+from app.services import whatsapp, whatsapp_media
 from app.services.common import NotFound
 from app.services.orders import OrderConflict, OutOfScope
 from app.services.whatsapp import (
@@ -37,6 +41,8 @@ from app.services.whatsapp import (
 )
 
 bp = Blueprint("whatsapp", __name__, url_prefix="/api/v1")
+
+log = logging.getLogger("bos.whatsapp")
 
 MAX_BODY_LENGTH = 4096
 _TEMPLATE_LANGUAGE = re.compile(r"[a-z]{2,3}(_[A-Z]{2})?")
@@ -61,6 +67,14 @@ def _outcomes() -> Iterator[None]:
         not_found_in_scope(outside.target_type, outside.target_id, outside.permission)
     except OrderConflict as exc:
         raise ApiError(409, exc.code, exc.message, extra=exc.extra) from None
+
+
+def _queue_media(tenant_id: uuid.UUID, message_id: uuid.UUID) -> None:
+    whatsapp_media.queue(current_app, tenant_id, message_id)
+
+
+def _queue_media_on_commit(tenant_id: uuid.UUID, message_id: uuid.UUID) -> None:
+    on_commit(partial(_queue_media, tenant_id, message_id))
 
 
 # ---- Store Connections --------------------------------------------------------------------------
@@ -183,6 +197,7 @@ def open_conversation() -> ResponseReturnValue:
             store_id=store_id,
             customer_phone=phone,
             customer_name=name,
+            queue=_queue_media_on_commit,
         )
     return jsonify(conv), 201
 
@@ -192,8 +207,76 @@ def open_conversation() -> ResponseReturnValue:
 def get_conversation(conversation_id: uuid.UUID) -> ResponseReturnValue:
     with _outcomes():
         return jsonify(
-            whatsapp.get_conversation(request_db(), current_user().access, conversation_id)
+            whatsapp.get_conversation(
+                request_db(),
+                current_user().access,
+                conversation_id,
+                queue=_queue_media_on_commit,
+            )
         ), 200
+
+
+@bp.get("/chat/conversations/<uuid:conversation_id>/messages/<uuid:message_id>/media")
+@require("chat.view", store_filtered=True)
+def get_media(conversation_id: uuid.UUID, message_id: uuid.UUID) -> ResponseReturnValue:
+    user = current_user()
+    with _outcomes():
+        media = whatsapp_media.find(request_db(), user.access, conversation_id, message_id)
+    if media.path is None:
+        raise ApiError(404, "not_found", "Not Found")
+    etag = str(message_id)
+    if request.if_none_match.contains(etag):
+        response = Response(status=304)
+        response.set_etag(etag)
+    else:
+        response = _open_media(media, user.tenant_id, etag)
+    response.headers["Cache-Control"] = "private, no-cache"
+    response.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+def _open_media(media: whatsapp_media.StoredMedia, tenant_id: uuid.UUID, etag: str) -> Response:
+    assert media.path is not None
+    if not media.path.startswith(f"tenant/{tenant_id}/"):
+        log.error("chat media path of another tenant refused")
+        raise ApiError(404, "not_found", "Not Found")
+    try:
+        stored = storage_for(current_app).open(media.path)
+    except (FileNotFoundError, StorageError) as exc:
+        log.warning("chat media file cannot be opened (%s)", type(exc).__name__)
+        raise ApiError(404, "not_found", "Not Found") from None
+    try:
+        size = os.fstat(stored.fileno()).st_size
+        response = send_file(
+            stored,
+            mimetype=media.served_mime,
+            as_attachment=media.attachment or request.args.get("download") == "1",
+            download_name=media.download_name,
+            conditional=False,  # done below: send_file cannot tell the size of an open file
+            etag=etag,
+        )
+        response.content_length = size
+        response.make_conditional(request, accept_ranges=True, complete_length=size)
+        return response
+    except RequestedRangeNotSatisfiable:
+        stored.close()
+        return Response(status=416, headers={"Content-Range": f"bytes */{size}"})
+    except BaseException:
+        stored.close()
+        raise
+
+
+@bp.post("/chat/conversations/<uuid:conversation_id>/messages/<uuid:message_id>/media/retry")
+@require("chat.view", store_filtered=True)
+def retry_media(conversation_id: uuid.UUID, message_id: uuid.UUID) -> ResponseReturnValue:
+    db = request_db()
+    with _outcomes():
+        whatsapp_media.find(db, current_user().access, conversation_id, message_id)
+    if whatsapp_media.reset_failed(db, message_id):
+        _queue_media_on_commit(current_user().tenant_id, message_id)
+        return jsonify({"status": "pending"}), 202
+    return jsonify({"status": whatsapp_media.status_of(db, message_id)}), 200
 
 
 def _template_params(raw: object) -> list[str] | None:
@@ -299,7 +382,7 @@ def simulate_inbound(conversation_id: uuid.UUID) -> ResponseReturnValue:
             store_id=uuid.UUID(conv["store_id"]),
             customer_phone=conv["customer_phone"],
             customer_name=conv["customer_name"],
-            body=msg_body,
+            content=whatsapp_media.Inbound("text", msg_body[:MAX_BODY_LENGTH]),
             external_message_id=f"sim-{uuid.uuid4().hex[:16]}",
         )
     return jsonify(res), 201
@@ -338,5 +421,7 @@ def receive_webhook() -> ResponseReturnValue:
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify({"processed": 0}), 200
-    processed = whatsapp.process_webhook_payload(engine_of(current_app), payload)
+    processed = whatsapp.process_webhook_payload(
+        engine_of(current_app), payload, queue=_queue_media
+    )
     return jsonify({"processed": processed}), 200

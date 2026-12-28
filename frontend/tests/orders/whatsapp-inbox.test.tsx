@@ -1,4 +1,4 @@
-import { act, fireEvent, screen } from "@testing-library/react";
+import { act, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { InboxWorkspace } from "@/app/[locale]/(shell)/sales/inbox/InboxWorkspace";
@@ -6,6 +6,7 @@ import type {
   WhatsAppConnection,
   WhatsAppConversationDetail,
   WhatsAppConversationSummary,
+  WhatsAppMedia,
   WhatsAppMessage,
 } from "@/lib/chat";
 
@@ -695,5 +696,277 @@ describe("Arabic", () => {
     expect(screen.getByText("رسالتان غير مقروءتين")).toBeTruthy();
     await open();
     expect(screen.getByText(/\{\{1\}\}/)).toBeTruthy();
+  });
+});
+
+const ready = (over: Partial<WhatsAppMedia> = {}): WhatsAppMedia => ({
+  status: "ready",
+  mime: null,
+  filename: null,
+  size: null,
+  width: null,
+  height: null,
+  ...over,
+});
+
+const attachment = (
+  id: string,
+  message_type: WhatsAppMessage["message_type"],
+  over: Partial<WhatsAppMessage> = {},
+) => message(id, "", { message_type, media: ready(), details: null, ...over });
+
+const fileUrl = (id: string) => `/api/v1/chat/conversations/conv-1/messages/${id}/media`;
+const bubble = (id: string) => document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
+const inBubble = (id: string) => within(bubble(id));
+
+async function openWith(messages: WhatsAppMessage[], locale: "en" | "ar" = "en") {
+  const state = world({ threads: { "conv-1": detail({ messages }), "conv-2": detail({ ...OTHER }) } });
+  const calls = serve(state);
+  show([SUMMARY, OTHER], locale);
+  await open();
+  return { state, calls };
+}
+
+describe("media messages", () => {
+  it("shows a photo and a sticker with their space reserved, opening full size in a new tab", async () => {
+    await openWith([
+      attachment("p1", "image", { body: "Blue one?", media: ready({ width: 1200, height: 1600 }) }),
+      attachment("p2", "sticker"),
+    ]);
+    const photo = inBubble("p1").getByRole("img", { name: "Blue one?" });
+    expect(photo.getAttribute("src")).toBe(fileUrl("p1"));
+    expect(photo.getAttribute("loading")).toBe("lazy");
+    expect(photo.getAttribute("width")).toBe("1200");
+    expect(photo.getAttribute("height")).toBe("1600");
+    const link = photo.closest("a")!;
+    expect(link.getAttribute("href")).toBe(fileUrl("p1"));
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(link.style.getPropertyValue("--ratio")).toBe("0.75");
+    expect(inBubble("p1").getByText("Blue one?").getAttribute("dir")).toBe("auto");
+    expect(inBubble("p2").getByRole("img", { name: "Sticker" })).toBeTruthy();
+  });
+
+  it("plays audio and video without fetching them up front, and offers a download", async () => {
+    await openWith([attachment("a1", "audio"), attachment("v1", "video", { body: "Look" })]);
+    const audio = bubble("a1").querySelector("audio")!;
+    expect(audio.getAttribute("src")).toBe(fileUrl("a1"));
+    expect(audio.getAttribute("preload")).toBe("none");
+    expect(audio.getAttribute("aria-label")).toBe("Audio");
+    expect(audio.controls).toBe(true);
+    const video = bubble("v1").querySelector("video")!;
+    expect(video.getAttribute("src")).toBe(fileUrl("v1"));
+    expect(video.getAttribute("preload")).toBe("metadata");
+    expect(video.getAttribute("aria-label")).toBe("Video");
+    expect(inBubble("a1").getByRole("link", { name: "Download" }).getAttribute("href")).toBe(`${fileUrl("a1")}?download=1`);
+    expect(inBubble("v1").getByRole("link", { name: "Download" }).getAttribute("href")).toBe(`${fileUrl("v1")}?download=1`);
+    expect(inBubble("v1").getByText("Look")).toBeTruthy();
+  });
+
+  it("shows a document's name and size", async () => {
+    await openWith([
+      attachment("d1", "document", { media: ready({ filename: "invoice.pdf", size: 1572864 }) }),
+      attachment("d2", "document", { media: ready({ size: 245760 }) }),
+      attachment("d3", "document", { media: ready({ filename: "tiny.txt", size: 37 }) }),
+    ]);
+    expect(inBubble("d1").getByText("invoice.pdf").getAttribute("dir")).toBe("auto");
+    expect(inBubble("d1").getByText(/1\.5\sMB/)).toBeTruthy();
+    expect(inBubble("d1").getByRole("link", { name: "Download" }).getAttribute("href")).toBe(`${fileUrl("d1")}?download=1`);
+    expect(inBubble("d2").getByText("Document")).toBeTruthy();
+    expect(inBubble("d2").getByText(/240\skB/)).toBeTruthy();
+    expect(inBubble("d3").getByText(/^1\skB/)).toBeTruthy();
+  });
+
+  it("shows a location with a map link and contacts with phone links", async () => {
+    await openWith([
+      attachment("l1", "location", {
+        media: null,
+        details: { latitude: 33.89, longitude: 35.5, name: "Hamra shop", address: "Main St" },
+      }),
+      attachment("c1", "contacts", {
+        media: null,
+        details: { contacts: [{ name: "Rami", phones: ["+961 (70) 123-456", "ext. 12"] }] },
+      }),
+    ]);
+    expect(inBubble("l1").getByText("Hamra shop")).toBeTruthy();
+    expect(inBubble("l1").getByText("Main St")).toBeTruthy();
+    const map = inBubble("l1").getByRole("link", { name: "Open map" });
+    expect(map.getAttribute("href")).toBe("https://www.google.com/maps?q=33.89,35.5");
+    expect(map.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(inBubble("c1").getByText("Rami")).toBeTruthy();
+    expect(inBubble("c1").getByRole("link", { name: "+961 (70) 123-456" }).getAttribute("href")).toBe("tel:+96170123456");
+    expect(inBubble("c1").getByText("ext. 12").closest("a")).toBeNull();
+  });
+
+  it.each([
+    ["pending", "Downloading…"],
+    ["failed", "Could not download this file."],
+    ["expired", "WhatsApp no longer has this file."],
+    ["too_large", "This file is over 25 MB. Open it in WhatsApp."],
+  ] as const)("says what happened to a %s file and keeps its caption", async (status, text) => {
+    await openWith([attachment("p1", "image", { body: "Caption", media: ready({ status }) })]);
+    expect(inBubble("p1").getByText(text)).toBeTruthy();
+    expect(inBubble("p1").getByText("Caption")).toBeTruthy();
+    expect(bubble("p1").querySelector("img")).toBeNull();
+    expect(inBubble("p1").queryByRole("button", { name: "Try again" }) !== null).toBe(status === "failed");
+  });
+
+  it("says a message cannot be shown when it is unsupported or its data is missing or odd", async () => {
+    const odd = [
+      attachment("u1", "unsupported", { media: null }),
+      attachment("u2", "image", { media: null }),
+      message("u3", "", { message_type: "audio" }),
+      attachment("u4", "video", { media: ready({ status: "gone" as WhatsAppMedia["status"] }) }),
+      attachment("u5", "location", { media: null, details: null }),
+      attachment("u6", "location", { media: null, details: { latitude: "33", longitude: 35 } }),
+      attachment("u7", "location", { media: null, details: { latitude: 99, longitude: 35 } }),
+      attachment("u8", "contacts", { media: null, details: { contacts: "Rami" } }),
+      attachment("u9", "contacts", { media: null, details: { contacts: [null, { name: 3, phones: "1" }] } }),
+      message("u10", "", { message_type: "order" as WhatsAppMessage["message_type"] }),
+    ];
+    await openWith(odd);
+    for (const { id } of odd) {
+      expect(inBubble(id).getByText("This message type can't be shown here. Open it in WhatsApp.")).toBeTruthy();
+    }
+  });
+
+  it("leaves an old [media] text message as it is", async () => {
+    await openWith([message("m1", "[media]")]);
+    expect(inBubble("m1").getByText("[media]")).toBeTruthy();
+  });
+
+  it("keeps the same picture and players across a poll", async () => {
+    const messages = () => [
+      attachment("p1", "image", { media: ready({ width: 10, height: 10 }) }),
+      attachment("a1", "audio"),
+      attachment("v1", "video"),
+    ];
+    const { state, calls } = await openWith(messages());
+    const before = ["img", "audio", "video"].map((tag) => document.querySelector(tag));
+
+    state.threads["conv-1"] = detail({ messages: [...messages(), message("m2", "New")] });
+    await flush(5000);
+    expect(threadCalls(calls)).toHaveLength(2);
+    expect(screen.getByText("New")).toBeTruthy();
+    ["img", "audio", "video"].forEach((tag, i) => expect(document.querySelector(tag)).toBe(before[i]));
+  });
+
+  it.each([
+    ["scrolls to the newest photo when its download finishes", 300, 2],
+    ["stays put when the reader is above the newest photo", 5000, 1],
+  ])("%s", async (_, top, scrolls) => {
+    const scroll = vi.fn();
+    Element.prototype.scrollIntoView = scroll;
+    const photo = (status: WhatsAppMedia["status"]) => [attachment("p1", "image", { media: ready({ status }) })];
+    const { state } = await openWith(photo("pending"));
+    expect(scroll).toHaveBeenCalledTimes(1);
+    // Grown, its bottom is below the window either way; its top says whether the reader is still at it.
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue({ top, bottom: top + 320 } as DOMRect);
+
+    await flush(5000);
+    expect(scroll).toHaveBeenCalledTimes(1);
+
+    state.threads["conv-1"] = detail({ messages: photo("ready") });
+    await flush(5000);
+    expect(bubble("p1").querySelector("img")).toBeTruthy();
+    expect(scroll).toHaveBeenCalledTimes(scrolls);
+
+    await flush(5000);
+    expect(scroll).toHaveBeenCalledTimes(scrolls);
+  });
+
+  it("offers to load a picture again when its file fails to load", async () => {
+    await openWith([attachment("p1", "image")]);
+    fireEvent.error(bubble("p1").querySelector("img")!);
+    expect(inBubble("p1").getByText("Could not download this file.")).toBeTruthy();
+    expect(bubble("p1").querySelector("img")).toBeNull();
+    await click(inBubble("p1").getByRole("button", { name: "Try again" }));
+    expect(bubble("p1").querySelector("img")!.getAttribute("src")).toBe(fileUrl("p1"));
+  });
+});
+
+describe("retrying a download", () => {
+  const failed = () => attachment("p1", "image", { media: ready({ status: "failed" }) });
+  const retryButton = () => inBubble("p1").getByRole("button", { name: "Try again" }) as HTMLButtonElement;
+
+  async function openFailed(answer: () => Response | Promise<Response>) {
+    const state = world({ threads: { "conv-1": detail({ messages: [failed()] }), "conv-2": detail({ ...OTHER }) } });
+    const calls = serve(state, (call) => (call.url.endsWith("/media/retry") ? answer() : undefined));
+    show();
+    await open();
+    return calls;
+  }
+
+  it("is disabled while it runs, then says it is downloading and keeps the draft", async () => {
+    let release!: (response: Response) => void;
+    const calls = await openFailed(() => new Promise<Response>((resolve) => (release = resolve)));
+    type("Type a reply…", "half written");
+    await click(retryButton());
+    expect(retryButton().disabled).toBe(true);
+    expect(calls.find((c) => c.method === "POST")!.url).toBe(`${fileUrl("p1")}/retry`);
+
+    await act(async () => release(reply(202, { status: "pending" })));
+    await flush();
+    expect(inBubble("p1").getByText("Downloading…")).toBeTruthy();
+    expect(valueOf("Type a reply…")).toBe("half written");
+  });
+
+  it("shows the error and can be tried again when it fails", async () => {
+    await openFailed(() => apiError(500, "internal_error"));
+    await click(retryButton());
+    expect(screen.getByText("Something went wrong on our side. Please try again.")).toBeTruthy();
+    expect(retryButton().disabled).toBe(false);
+  });
+
+  it("does not report into another chat when the answer is late", async () => {
+    let release!: (response: Response) => void;
+    await openFailed(() => new Promise<Response>((resolve) => (release = resolve)));
+    await click(retryButton());
+    await back();
+    await open(/Karim Saad/);
+    await act(async () => release(apiError(500, "internal_error")));
+    await flush();
+    expect(screen.queryByText("Something went wrong on our side. Please try again.")).toBeNull();
+    expect(screen.getByText("First question")).toBeTruthy();
+  });
+});
+
+describe("media in the chat list and in Arabic", () => {
+  it("names the kind of the last message, with its caption when there is one", () => {
+    serve(world());
+    show([
+      { ...SUMMARY, last_message_type: "image", last_message_preview: "blue one?" },
+      { ...OTHER, last_message_type: "audio", last_message_preview: "" },
+    ]);
+    expect(screen.getByRole("button", { name: /Nadia Haddad/ }).textContent).toContain("Photo · blue one?");
+    expect(screen.getByRole("button", { name: /Karim Saad/ }).textContent).toContain("Audio");
+    expect(screen.getByRole("button", { name: /Karim Saad/ }).textContent).not.toContain("Audio ·");
+  });
+
+  it("adds no label for a text message or an older server", () => {
+    serve(world());
+    show([{ ...SUMMARY, last_message_type: "text" }, { ...OTHER, last_message_type: null }]);
+    expect(screen.getByText("Is size M available?")).toBeTruthy();
+    expect(screen.getByText("Hello")).toBeTruthy();
+  });
+
+  it("speaks Arabic", async () => {
+    const state = world({
+      threads: {
+        "conv-1": detail({
+          messages: [
+            attachment("p1", "image", { media: ready({ status: "failed" }) }),
+            attachment("u1", "unsupported", { media: null }),
+          ],
+        }),
+      },
+    });
+    serve(state);
+    show([{ ...SUMMARY, last_message_type: "image", last_message_preview: null }], "ar");
+    expect(screen.getByRole("button", { name: /Nadia Haddad/ }).textContent).toContain("صورة");
+    await open();
+    expect(screen.getByText("تعذّر تنزيل هذا الملف.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "حاول مرة أخرى" })).toBeTruthy();
+    expect(screen.getByText("لا يمكن عرض هذا النوع من الرسائل هنا. افتحه في واتساب.")).toBeTruthy();
   });
 });

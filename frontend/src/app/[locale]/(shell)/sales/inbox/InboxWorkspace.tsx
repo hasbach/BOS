@@ -19,6 +19,7 @@ import {
   listConversations,
   listWhatsAppConnections,
   openConversation,
+  retryMedia,
   saveWhatsAppConnection,
   sendChatMessage,
   simulateInboundMessage,
@@ -38,6 +39,7 @@ import type { Seed } from "@/lib/seed";
 import { useMe } from "@/lib/session";
 
 import styles from "./inbox.module.css";
+import { MEDIA_KINDS, MessageMedia } from "./MessageMedia";
 
 type Tab = "conversations" | "connections";
 const STATUSES: CoexistenceStatus[] = ["pending", "eligible", "not_eligible", "connected"];
@@ -101,7 +103,17 @@ function usePolling(
   }, [target, intervalMs]);
 }
 
-function MessageBubble({ message }: { message: WhatsAppMessage }) {
+const TEXT_TYPES = new Set<string>(["text", "template", "order_confirmation"]);
+
+function MessageBubble({
+  conversationId,
+  message,
+  onRetry,
+}: {
+  conversationId: string;
+  message: WhatsAppMessage;
+  onRetry: () => Promise<void>;
+}) {
   const t = useTranslations("chat");
   const failed = message.delivery_status === "failed";
   // WhatsApp gave no clear answer: the message may or may not have arrived.
@@ -111,7 +123,14 @@ function MessageBubble({ message }: { message: WhatsAppMessage }) {
       data-message-id={message.id}
       className={`${styles.bubble} ${message.direction === "inbound" ? styles.bubbleIn : styles.bubbleOut}`}
     >
-      <div dir="auto">{message.body}</div>
+      {TEXT_TYPES.has(message.message_type) ? (
+        <div dir="auto">{message.body}</div>
+      ) : (
+        <>
+          <MessageMedia conversationId={conversationId} message={message} onRetry={onRetry} />
+          {message.body ? <div dir="auto">{message.body}</div> : null}
+        </>
+      )}
       <div className={styles.meta} style={{ marginTop: 4 }}>
         {message.template_name ? <bdi>[{message.template_name}] · </bdi> : null}
         <span className={failed ? styles.failed : unconfirmed ? styles.unconfirmed : undefined}>
@@ -255,9 +274,11 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
   });
 
   const activeId = active?.id ?? null;
-  const newestMessageId = active?.messages[active.messages.length - 1]?.id;
+  const newestMessage = active?.messages[active.messages.length - 1];
+  const newestMessageId = newestMessage?.id;
+  const newestMediaStatus = newestMessage?.media?.status;
   const threadRef = useRef<HTMLDivElement>(null);
-  const seenRef = useRef<{ thread: string; message: string | undefined } | null>(null);
+  const seenRef = useRef<{ thread: string; message: string | undefined; media: string | undefined } | null>(null);
 
   useEffect(() => {
     if (activeId === null) {
@@ -265,18 +286,22 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
       return;
     }
     const seen = seenRef.current;
-    seenRef.current = { thread: activeId, message: newestMessageId };
-    if (seen?.thread === activeId && seen.message === newestMessageId) return;
+    seenRef.current = { thread: activeId, message: newestMessageId, media: newestMediaStatus };
+    const sameNewest = seen?.thread === activeId && seen.message === newestMessageId;
+    if (sameNewest && seen.media === newestMediaStatus) return;
     const bubbles = Array.from(threadRef.current?.querySelectorAll<HTMLElement>("[data-message-id]") ?? []);
     const newest = bubbles[bubbles.length - 1];
     if (!newest) return;
-    if (seen?.thread === activeId) {
+    if (sameNewest) {
+      // Its file arrived and made it taller: follow only a reader who is still at it.
+      if (newest.getBoundingClientRect().top >= window.innerHeight) return;
+    } else if (seen?.thread === activeId) {
       // What was newest is below the screen: the person scrolled up to read, so leave them there.
       const previous = bubbles.find((bubble) => bubble.dataset.messageId === seen.message);
       if (previous && previous.getBoundingClientRect().bottom > window.innerHeight) return;
     }
     newest.scrollIntoView?.({ block: "nearest" });
-  }, [activeId, newestMessageId]);
+  }, [activeId, newestMessageId, newestMediaStatus]);
 
   const hydrateForm = useCallback((storeId: string, conns: WhatsAppConnection[]) => {
     const saved = conns.find((c) => c.store_id === storeId);
@@ -442,6 +467,30 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
     }
   };
 
+  const handleRetryMedia = async (convId: string, messageId: string) => {
+    setBanner(null);
+    const signal = unmountAbortRef.current?.signal;
+    // The answer may come after the person has moved to another chat.
+    const gone = () => signal?.aborted || activeIdRef.current !== convId;
+    try {
+      const { status } = await retryMedia(convId, messageId);
+      if (gone()) return;
+      // A poll already on its way still says "failed".
+      threadVersionRef.current += 1;
+      setActive(
+        (now) =>
+          now && {
+            ...now,
+            messages: now.messages.map((m) =>
+              m.id === messageId && m.media ? { ...m, media: { ...m.media, status } } : m,
+            ),
+          },
+      );
+    } catch (err) {
+      if (!gone() && !isAbortError(err)) setBanner({ tone: "bad", text: errorMessage(tErrors, err) });
+    }
+  };
+
   const handleSimulateInbound = async () => {
     if (!active || !simText.trim()) return;
     const convId = active.id;
@@ -556,7 +605,14 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
                 {active.messages.length === 0 ? (
                   <Empty title={t("noMessages")} />
                 ) : (
-                  active.messages.map((m) => <MessageBubble key={m.id} message={m} />)
+                  active.messages.map((m) => (
+                    <MessageBubble
+                      key={m.id}
+                      conversationId={active.id}
+                      message={m}
+                      onRetry={() => handleRetryMedia(active.id, m.id)}
+                    />
+                  ))
                 )}
               </div>
             </Card>
@@ -715,31 +771,36 @@ export function InboxWorkspace({ seed }: { seed?: Seed<WhatsAppConversationSumma
               {conversations.length === 0 ? (
                 <Empty title={t("noConversations")} />
               ) : (
-                conversations.map((c) => (
-                  <Card key={c.id}>
-                    <button
-                      type="button"
-                      className={styles.convBtn}
-                      onClick={() => void openThread(c.id)}
-                    >
-                      <div className={styles.row}>
-                        <strong>{c.customer_name || c.customer_phone}</strong>
-                        {c.unread_count > 0 ? <Chip tone="info">{t("unread", { count: c.unread_count })}</Chip> : null}
-                        <Chip tone={c.window_open ? "ok" : "warn"}>
-                          {c.window_open ? t("windowOpen") : t("windowExpired")}
-                        </Chip>
-                      </div>
-                      <div className={styles.meta} style={{ marginTop: 4 }}>
-                        {c.store_name} · {c.customer_phone}
-                      </div>
-                      {c.last_message_preview ? (
-                        <div className={styles.meta} style={{ marginTop: 4 }}>
-                          {c.last_message_preview}
+                conversations.map((c) => {
+                  const kind = MEDIA_KINDS.find((k) => k === c.last_message_type);
+                  return (
+                    <Card key={c.id}>
+                      <button
+                        type="button"
+                        className={styles.convBtn}
+                        onClick={() => void openThread(c.id)}
+                      >
+                        <div className={styles.row}>
+                          <strong>{c.customer_name || c.customer_phone}</strong>
+                          {c.unread_count > 0 ? <Chip tone="info">{t("unread", { count: c.unread_count })}</Chip> : null}
+                          <Chip tone={c.window_open ? "ok" : "warn"}>
+                            {c.window_open ? t("windowOpen") : t("windowExpired")}
+                          </Chip>
                         </div>
-                      ) : null}
-                    </button>
-                  </Card>
-                ))
+                        <div className={styles.meta} style={{ marginTop: 4 }}>
+                          {c.store_name} · {c.customer_phone}
+                        </div>
+                        {kind || c.last_message_preview ? (
+                          <div className={styles.meta} style={{ marginTop: 4 }}>
+                            {kind ? t(`media.kinds.${kind}`) : null}
+                            {kind && c.last_message_preview ? " · " : null}
+                            {c.last_message_preview ? <bdi>{c.last_message_preview}</bdi> : null}
+                          </div>
+                        ) : null}
+                      </button>
+                    </Card>
+                  );
+                })
               )}
             </>
           ) : null}

@@ -152,3 +152,48 @@
   align-items: center;
   min-height: 44px;
 }
+
+.media {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  max-inline-size: 100%;
+}
+
+/* Sized from the ratio, so nothing moves when the file arrives; at most 320px either way. */
+.picture {
+  display: block;
+  inline-size: min(320px, 320px * var(--ratio));
+  min-inline-size: 44px;
+  min-block-size: 44px;
+  max-inline-size: 100%;
+  max-block-size: 320px;
+  aspect-ratio: var(--ratio);
+}
+
+.picture img {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: contain;
+}
+
+.sticker {
+  inline-size: min(160px, 160px * var(--ratio));
+  max-block-size: 160px;
+}
+
+.audio {
+  inline-size: 260px;
+  max-inline-size: 100%;
+  min-block-size: 44px;
+}
+
+.video {
+  display: block;
+  inline-size: clamp(220px, 320px * var(--ratio), 320px);
+  max-inline-size: 100%;
+  max-block-size: 320px;
+  aspect-ratio: var(--ratio);
+}

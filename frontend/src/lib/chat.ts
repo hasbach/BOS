@@ -31,15 +31,43 @@ export interface WhatsAppConversationSummary {
   last_inbound_at: string | null;
   last_message_at: string;
   last_message_preview: string | null;
+  /** Missing from an older server, null for a conversation not written to since. */
+  last_message_type?: string | null;
   unread_count: number;
   store_connected: boolean;
+}
+
+export type MediaStatus = "pending" | "ready" | "failed" | "expired" | "too_large";
+
+export interface WhatsAppMedia {
+  status: MediaStatus;
+  mime: string | null;
+  filename: string | null;
+  size: number | null;
+  width: number | null;
+  height: number | null;
 }
 
 export interface WhatsAppMessage {
   id: string;
   direction: "inbound" | "outbound";
-  message_type: "text" | "template" | "order_confirmation";
+  message_type:
+    | "text"
+    | "template"
+    | "order_confirmation"
+    | "image"
+    | "sticker"
+    | "audio"
+    | "video"
+    | "document"
+    | "location"
+    | "contacts"
+    | "unsupported";
+  /** The caption for the media types, and possibly empty for them. */
   body: string;
+  media?: WhatsAppMedia | null;
+  /** A location or contact cards; shaped by the sender's phone, so read it with care. */
+  details?: object | null;
   template_name: string | null;
   external_message_id: string | null;
   delivery_status: "received" | "queued" | "sent" | "delivered" | "read" | "failed";
@@ -109,6 +137,13 @@ export async function sendChatMessage(
   return api.post<WhatsAppMessage | { id: string; replayed: true }>(`/chat/conversations/${conversationId}/messages`, body, {
     idempotencyKey,
   });
+}
+
+export const mediaUrl = (conversationId: string, messageId: string, download = false) =>
+  `/api/v1/chat/conversations/${conversationId}/messages/${messageId}/media${download ? "?download=1" : ""}`;
+
+export async function retryMedia(conversationId: string, messageId: string): Promise<{ status: MediaStatus }> {
+  return api.post<{ status: MediaStatus }>(`/chat/conversations/${conversationId}/messages/${messageId}/media/retry`);
 }
 
 export async function simulateInboundMessage(conversationId: string, body: string): Promise<void> {

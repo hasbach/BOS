@@ -215,6 +215,7 @@ function isConversationSummary(value: unknown): value is WhatsAppConversationSum
     typeof value.window_open === "boolean" &&
     [value.window_expires_at, value.last_inbound_at, value.last_message_preview].every(isNullableString) &&
     isString(value.last_message_at) &&
+    (value.last_message_type === undefined || isNullableString(value.last_message_type)) &&
     Number.isSafeInteger(value.unread_count) &&
     typeof value.store_connected === "boolean"
   );

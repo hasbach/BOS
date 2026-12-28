@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -22,6 +23,7 @@ from sqlalchemy.orm import Session
 
 from app.config import Config
 from app.core.db import engine_of
+from app.core.storage import LocalDiskStorage
 from app.services import whatsapp
 from tests.dbsupport import TwoTenants, World, insert
 from tests.isolation.coverage import covers
@@ -30,6 +32,8 @@ CONNS = "/api/v1/chat/connections"
 CONVS = "/api/v1/chat/conversations"
 CONV = "/api/v1/chat/conversations/<uuid:conversation_id>"
 MSGS = "/api/v1/chat/conversations/<uuid:conversation_id>/messages"
+MEDIA = "/api/v1/chat/conversations/<uuid:conversation_id>/messages/<uuid:message_id>/media"
+RETRY = f"{MEDIA}/retry"
 SIM = "/api/v1/chat/conversations/<uuid:conversation_id>/simulate-inbound"
 CSRF = {"X-BOS-CSRF": "1"}
 
@@ -41,6 +45,8 @@ CSRF = {"X-BOS-CSRF": "1"}
 @covers("GET", CONV, "missing_permission")
 @covers("POST", MSGS, "missing_permission")
 @covers("POST", SIM, "missing_permission")
+@covers("GET", MEDIA, "missing_permission")
+@covers("POST", RETRY, "missing_permission")
 def test_m35_missing_permission(client: FlaskClient, two_tenants: Any) -> None:
     cid = uuid.uuid4()
     for method, url in (
@@ -51,6 +57,8 @@ def test_m35_missing_permission(client: FlaskClient, two_tenants: Any) -> None:
         ("GET", f"{CONVS}/{cid}"),
         ("POST", f"{CONVS}/{cid}/messages"),
         ("POST", f"{CONVS}/{cid}/simulate-inbound"),
+        ("GET", f"{CONVS}/{cid}/messages/{cid}/media"),
+        ("POST", f"{CONVS}/{cid}/messages/{cid}/media/retry"),
     ):
         resp = client.open(url, method=method, headers=CSRF, json={})
         assert resp.status_code in (401, 403)
@@ -63,20 +71,27 @@ def test_m35_missing_permission(client: FlaskClient, two_tenants: Any) -> None:
 @covers("GET", CONV, "cross_tenant")
 @covers("POST", MSGS, "cross_tenant")
 @covers("POST", SIM, "cross_tenant")
+@covers("GET", MEDIA, "cross_tenant")
+@covers("POST", RETRY, "cross_tenant")
 @covers("GET", CONNS, "cross_store")
 @covers("GET", CONVS, "cross_store")
 @covers("POST", CONVS, "cross_store")
 @covers("GET", CONV, "cross_store")
 @covers("POST", MSGS, "cross_store")
 @covers("POST", SIM, "cross_store")
+@covers("GET", MEDIA, "cross_store")
+@covers("POST", RETRY, "cross_store")
 def test_m35_cross_tenant_and_cross_store(
     app: Flask,
     config: Config,
     user_client: Callable[[uuid.UUID, uuid.UUID], FlaskClient],
     fresh_staffed_tenants: TwoTenants,
+    owner_engine: Engine,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setitem(app.extensions, "bos_config", replace(config, environment="development"))
+    storage = app.extensions["bos_storage"] = LocalDiskStorage(tmp_path)
     a, b = fresh_staffed_tenants.a, fresh_staffed_tenants.b
     owner_a = user_client(a.user_id, a.tenant_id)
     owner_b = user_client(b.user_id, b.tenant_id)
@@ -90,6 +105,24 @@ def test_m35_cross_tenant_and_cross_store(
         )
         assert result.status_code == 201, result.get_json()
         return str(result.get_json()["id"])
+
+    def add_file(conversation_id: str, tenant_id: uuid.UUID, status: str) -> uuid.UUID:
+        message_id = uuid.uuid4()
+        path = storage.save(tenant_id, b"file", suffix=".bin") if status == "ready" else None
+        with owner_engine.begin() as conn:
+            insert(
+                conn,
+                "whatsapp_messages",
+                id=message_id,
+                tenant_id=tenant_id,
+                conversation_id=uuid.UUID(conversation_id),
+                direction="inbound",
+                message_type="document",
+                body="",
+                media_status=status,
+                media_path=path,
+            )
+        return message_id
 
     local = open_chat(owner_a, a.store_id)
     other_store = open_chat(owner_a, a.second_store_id)
@@ -118,6 +151,27 @@ def test_m35_cross_tenant_and_cross_store(
         for suffix in ("messages", "simulate-inbound"):
             result = client.post(f"{url}/{suffix}", headers=CSRF, json={"body": "Forbidden"})
             assert result.status_code == 404, result.get_json()
+        # The file, its retry and a visible conversation's address with the hidden message.
+        hidden_tenant = b.tenant_id if hidden == other_tenant else a.tenant_id
+        ready = add_file(hidden, hidden_tenant, "ready")
+        failed = add_file(hidden, hidden_tenant, "failed")
+        missing = client.get(f"{CONVS}/{uuid.uuid4()}").get_json()
+        for chat in (hidden, local):
+            messages = f"{CONVS}/{chat}/messages"
+            for result in (
+                client.get(f"{messages}/{ready}/media"),
+                client.post(f"{messages}/{failed}/media/retry", headers=CSRF),
+            ):
+                assert (result.status_code, result.get_json()) == (404, missing)
+        with owner_engine.connect() as conn:
+            status = conn.execute(
+                text("SELECT media_status FROM whatsapp_messages WHERE id = :id"), {"id": failed}
+            ).scalar_one()
+        assert status == "failed"
+
+    own = f"{CONVS}/{local}/messages/{add_file(local, a.tenant_id, 'ready')}/media"
+    for client in (owner_a, limited):
+        assert client.get(own).data == b"file"
 
     assert owner_a.put(CONNS, headers=CSRF, json={"store_id": str(b.store_id)}).status_code == 404
 

@@ -258,6 +258,7 @@ def test_catalog_rows_ledger_included_and_product_photo_files_are_removed_too(
         folder = uploads / "tenant" / str(tenant_id)
         (folder / "photo-thumb.webp").write_bytes(b"t")
         (folder / "photo-large.webp").write_bytes(b"l")
+        (folder / "chat-file.bin").write_bytes(b"c")
 
     code = local_api.main(["purge-test-businesses", "--yes"])
 

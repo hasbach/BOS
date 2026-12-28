@@ -44,7 +44,18 @@ paths:
       tags: [chat]
       summary: List WhatsApp conversations for permitted stores (permission chat.view, store-filtered)
       responses:
-        '200': { description: OK }
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [conversations]
+                properties:
+                  conversations:
+                    type: array
+                    maxItems: 50
+                    items: { $ref: '#/components/schemas/ConversationSummary' }
         '403': { description: "`forbidden`" }
     post:
       tags: [chat]
@@ -63,6 +74,9 @@ paths:
     get:
       tags: [chat]
       summary: Get conversation details and its newest messages (permission chat.view, store-filtered)
+      description: |
+        Marks the conversation as read. Its `pending` files that nobody has been downloading for
+        2 minutes are queued again, or become `failed` after 3 attempts.
       parameters:
         - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
@@ -106,6 +120,69 @@ paths:
         '404': { description: "`not_found`" }
         '409': { description: "`window_expired` or `whatsapp_not_connected` or `idempotency_conflict` — 24-hour window expired or store not connected" }
 
+  /chat/conversations/{conversationId}/messages/{messageId}/media:
+    get:
+      tags: [chat]
+      summary: The file a customer sent (permission chat.view, store-filtered)
+      description: |
+        Photos and stickers are WebP; `audio/ogg`, `audio/mpeg`, `audio/mp4`, `audio/aac`,
+        `audio/amr`, `video/mp4` and `video/3gpp` are served as themselves. Everything else, and
+        every document, is `application/octet-stream` with `Content-Disposition: attachment`.
+        Every answer below 400 has `ETag` (the message id), `Cache-Control: private, no-cache`,
+        `Content-Security-Policy: default-src 'none'; sandbox` and
+        `X-Content-Type-Options: nosniff`.
+      parameters:
+        - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: messageId, in: path, required: true, schema: { type: string, format: uuid } }
+        - name: download
+          in: query
+          description: "`1` always answers as an attachment."
+          schema: { type: string }
+        - name: Range
+          in: header
+          description: One byte range, for example `bytes=0-1023`.
+          schema: { type: string }
+        - { name: If-None-Match, in: header, schema: { type: string } }
+      responses:
+        '200': { description: The whole file (`Accept-Ranges` is `bytes`) }
+        '206': { description: The part asked for with `Range`; see `Content-Range` }
+        '304': { description: Not modified }
+        '403': { description: "`forbidden`" }
+        '404': { description: "`not_found` (also when the file is not `ready`)" }
+        '416': { description: "The range is outside the file or not a single range; empty body, `Content-Range` gives the size" }
+
+  /chat/conversations/{conversationId}/messages/{messageId}/media/retry:
+    post:
+      tags: [chat]
+      summary: Try a failed download again (permission chat.view, store-filtered)
+      parameters:
+        - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: messageId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Nothing to retry; the current status (null for a message without a file)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    anyOf:
+                      - { $ref: '#/components/schemas/MediaStatus' }
+                      - { type: 'null' }
+        '202':
+          description: It had failed and is queued again
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, const: pending }
+        '403': { description: "`forbidden`" }
+        '404': { description: "`not_found`" }
+
   /chat/conversations/{conversationId}/simulate-inbound:
     post:
       tags: [chat]
@@ -132,7 +209,8 @@ paths:
         A `failed` status stores the reason from its `errors[0]` (`error_data.details`, else
         `message`, else `title`) in the message's `error_message`. A status without a reason
         keeps the stored one, except `no_confirmation`, which any status clears. Malformed parts
-        of a payload are ignored.
+        of a payload are ignored. How each message `type` is stored is in `data-model.md`; a
+        customer's file is downloaded after this answer.
       parameters:
         - { name: X-Hub-Signature-256, in: header, required: true, schema: { type: string } }
       responses:
@@ -203,12 +281,13 @@ components:
       properties:
         id: { type: string, format: uuid }
         direction: { type: string, enum: [inbound, outbound] }
-        message_type: { type: string, enum: [text, template, order_confirmation] }
+        message_type: { $ref: '#/components/schemas/MessageType' }
         body:
           type: string
           description: |
             For a template: its parameters joined with line breaks, or the template name when it
-            has none.
+            has none. For a file: its caption, or empty. Empty for `location`, `contacts` and
+            `unsupported`.
         template_name: { type: [string, 'null'] }
         external_message_id: { type: [string, 'null'] }
         delivery_status: { type: string, enum: [received, queued, sent, delivered, read, failed] }
@@ -219,7 +298,81 @@ components:
             The reason for a failed message, or exactly `no_confirmation` for a `queued` message
             that Meta may or may not have taken. Never contains the access token.
         order_id: { type: [string, 'null'], format: uuid }
+        media:
+          description: The file of an `image`, `sticker`, `audio`, `video` or `document`; else null.
+          anyOf:
+            - { $ref: '#/components/schemas/Media' }
+            - { type: 'null' }
+        details:
+          description: For `location` and `contacts`; else null.
+          anyOf:
+            - { $ref: '#/components/schemas/LocationDetails' }
+            - { $ref: '#/components/schemas/ContactsDetails' }
+            - { type: 'null' }
         created_at: { type: string, format: date-time }
+
+    MessageType:
+      type: string
+      enum: [text, template, order_confirmation, image, sticker, audio, video, document, location, contacts, unsupported]
+
+    MediaStatus:
+      type: string
+      enum: [pending, ready, failed, expired, too_large]
+
+    Media:
+      type: object
+      required: [status, mime, filename, size, width, height]
+      additionalProperties: false
+      properties:
+        status: { $ref: '#/components/schemas/MediaStatus' }
+        mime:
+          type: [string, 'null']
+          description: As the customer's phone named it, parameters included; `image/webp` for a ready photo or sticker.
+        filename: { type: [string, 'null'], maxLength: 255 }
+        size: { type: [integer, 'null'], description: Bytes of the saved file; null unless `ready`. }
+        width: { type: [integer, 'null'], description: Only for a ready photo or sticker. }
+        height: { type: [integer, 'null'], description: Only for a ready photo or sticker. }
+
+    LocationDetails:
+      type: object
+      required: [latitude, longitude, name, address]
+      additionalProperties: false
+      properties:
+        latitude: { type: number, minimum: -90, maximum: 90 }
+        longitude: { type: number, minimum: -180, maximum: 180 }
+        name: { type: [string, 'null'], maxLength: 500 }
+        address: { type: [string, 'null'], maxLength: 500 }
+
+    ContactsDetails:
+      type: object
+      required: [contacts]
+      additionalProperties: false
+      properties:
+        contacts:
+          type: array
+          minItems: 1
+          maxItems: 10
+          items:
+            type: object
+            required: [name, phones]
+            additionalProperties: false
+            properties:
+              name: { type: string, description: The first phone number when the contact has no name. }
+              phones: { type: array, maxItems: 5, items: { type: string } }
+
+    ConversationSummary:
+      type: object
+      required: [id, last_message_preview, last_message_type]
+      properties:
+        id: { type: string, format: uuid }
+        last_message_preview:
+          type: [string, 'null']
+          description: The first 200 characters of the newest message; null when it has no text.
+        last_message_type:
+          description: The type of the newest message; null when there is none, or it is older than this field.
+          anyOf:
+            - { $ref: '#/components/schemas/MessageType' }
+            - { type: 'null' }
 
     MessageReplay:
       type: object
@@ -231,14 +384,18 @@ components:
 
     ConversationMessages:
       type: object
-      description: The conversation summary, plus its newest messages.
-      required: [messages, has_older_messages]
+      description: The conversation summary (`ConversationSummary`), plus its newest messages.
+      required: [last_message_type, messages, has_older_messages]
       properties:
         messages:
           type: array
           maxItems: 200
           description: The newest 200 messages, oldest first.
           items: { $ref: '#/components/schemas/Message' }
+        last_message_type:
+          anyOf:
+            - { $ref: '#/components/schemas/MessageType' }
+            - { type: 'null' }
         has_older_messages:
           type: boolean
           description: True when the conversation has more than the 200 messages returned.

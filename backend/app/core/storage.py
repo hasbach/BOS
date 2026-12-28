@@ -2,24 +2,26 @@
 
 M0 T068 (store logos, research R14), generalised in M1 T031 for product photos (R50).
 
-**Paths are always made here.** A stored file is ``tenant/<tenant_id>/<random>.webp``; the
-random part is 32 bytes from ``secrets``. Nothing a client sends (file name, MIME type, form
-field) ever reaches a path, and every path handed back to the backend is checked against that
-exact shape and must resolve inside the storage root, so a path from anywhere else is refused
-with ``StorageError``.
+**Paths are always made here.** A stored file is ``tenant/<tenant_id>/<random>.webp`` (or
+``.bin``: a chat file kept as it came); the random part is 32 bytes from ``secrets``. Nothing
+a client sends (file name, MIME type, form field) ever reaches a path, and every path handed
+back to the backend is checked against that exact shape and must resolve inside the storage
+root, so a path from anywhere else is refused with ``StorageError``.
 
 **Images are decoded, never trusted.** Every upload goes through one path (``_decode``): a
-size limit per kind (store logo 2 MB, product photo 5 MB; ``file_too_large``), Pillow
-restricted to the PNG, JPEG and WebP decoders (the decoded format decides; extension and
-client MIME type are ignored), anything else refused (``file_not_image``), the dimensions
-checked from the header *before* decoding so a small file that claims a huge picture (over
-40 megapixels) is refused without allocating it (``file_too_large``), then the EXIF
-orientation applied. Every output is re-encoded as WebP from a fresh image holding only the
-pixels, so no metadata (EXIF, ICC, XMP, text chunks) survives.
+size limit per kind (store logo 2 MB, product photo 5 MB, chat photo 25 MB;
+``file_too_large``), Pillow restricted to the PNG, JPEG and WebP decoders (the decoded format
+decides; extension and client MIME type are ignored), anything else refused
+(``file_not_image``), the dimensions checked from the header *before* decoding so a small file
+that claims a huge picture (over 40 megapixels) is refused without allocating it
+(``file_too_large``), then the EXIF orientation applied. Every output is re-encoded as WebP
+from a fresh image holding only the pixels, so no metadata (EXIF, ICC, XMP, text chunks)
+survives.
 
 * ``prepare_logo``: one WebP fitting 512x512 (unchanged from M0).
 * ``prepare_product_photo``: a thumbnail fitting 320x320 and a large image fitting
   1080x1080, both WebP at quality 80, plus the large image's width and height.
+* ``prepare_chat_photo``: one WebP fitting 1600x1600, plus its width and height.
 
 The backend is chosen by ``storage_for(app)``: a backend placed in
 ``app.extensions["bos_storage"]`` if any (for later milestones or tests), else the local disk
@@ -46,6 +48,7 @@ from werkzeug.wsgi import wrap_file
 # Upload limits per kind, checked before anything is decoded.
 LOGO_MAX_BYTES = 2 * 1024 * 1024
 PRODUCT_PHOTO_MAX_BYTES = 5 * 1024 * 1024
+CHAT_MEDIA_MAX_BYTES = 25 * 1024 * 1024
 # A 40-megapixel picture still decodes in a sensible amount of memory (about 160 MB as RGBA);
 # anything larger is refused from its header alone. Same for every kind.
 MAX_SOURCE_PIXELS = 40_000_000
@@ -60,9 +63,14 @@ PHOTO_LARGE_SIDE = 1080
 PHOTO_QUALITY = 80
 PHOTO_MIME = "image/webp"
 
+CHAT_PHOTO_SIDE = 1600
+
 _PATH = re.compile(
-    r"tenant/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[A-Za-z0-9_-]{20,64}\.webp"
+    r"tenant/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[A-Za-z0-9_-]{20,64}\.(?:webp|bin)"
 )
+
+
+Suffix = Literal[".webp", ".bin"]
 
 
 class StorageError(ValueError):
@@ -78,7 +86,7 @@ class UploadRejected(ValueError):
 
 
 class Storage(Protocol):
-    def save(self, tenant_id: uuid.UUID, data: bytes) -> str:
+    def save(self, tenant_id: uuid.UUID, data: bytes, *, suffix: Suffix = ".webp") -> str:
         """Store ``data`` under a new server-generated path and return that path."""
 
     def open(self, path: str) -> BinaryIO:
@@ -112,8 +120,8 @@ class LocalDiskStorage:
                 return full
         raise StorageError("storage path outside the root")
 
-    def save(self, tenant_id: uuid.UUID, data: bytes) -> str:
-        path = f"tenant/{uuid.UUID(str(tenant_id))}/{secrets.token_urlsafe(32)}.webp"
+    def save(self, tenant_id: uuid.UUID, data: bytes, *, suffix: Suffix = ".webp") -> str:
+        path = f"tenant/{uuid.UUID(str(tenant_id))}/{secrets.token_urlsafe(32)}{suffix}"
         full = self._full_path(path)
         full.parent.mkdir(parents=True, exist_ok=True)
         # Written next to its final place, then renamed: a reader never sees half a file.
@@ -240,3 +248,17 @@ def prepare_product_photo(data: bytes) -> PreparedPhoto:
     thumb_img = _resize(large_img, PHOTO_THUMB_SIDE)
     thumb = _encode_webp(thumb_img, PHOTO_QUALITY)
     return PreparedPhoto(thumb=thumb, large=large, width=width, height=height)
+
+
+@dataclass(frozen=True)
+class PreparedChatPhoto:
+    data: bytes
+    width: int
+    height: int
+
+
+def prepare_chat_photo(data: bytes) -> PreparedChatPhoto:
+    """One WebP fitting 1600x1600 at quality 80 (25 MB limit); an animation's first frame."""
+    image = _resize(_decode(data, CHAT_MEDIA_MAX_BYTES, CHAT_PHOTO_SIDE), CHAT_PHOTO_SIDE)
+    width, height = image.size
+    return PreparedChatPhoto(_encode_webp(image, PHOTO_QUALITY), width, height)

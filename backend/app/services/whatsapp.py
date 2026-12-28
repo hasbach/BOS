@@ -32,8 +32,10 @@ from app.core import audit
 from app.core.identifiers import InvalidIdentifier, normalize_phone
 from app.core.permissions import Access
 from app.core.tenancy import tenant_transaction
+from app.services import whatsapp_media
 from app.services.common import NotFound
 from app.services.orders import OrderConflict, OutOfScope
+from app.services.whatsapp_media import Inbound, QueueMedia, clean, objects
 
 WINDOW_HOURS = 24
 COEXISTENCE_STATUSES = frozenset({"pending", "eligible", "not_eligible", "connected"})
@@ -288,6 +290,7 @@ def _conv_summary(r: Any) -> dict[str, Any]:
         "last_inbound_at": last_in.isoformat() if last_in else None,
         "last_message_at": r.last_message_at.isoformat(),
         "last_message_preview": r.last_message_preview,
+        "last_message_type": r.last_message_type,
         "unread_count": int(r.unread_count),
         "store_connected": bool(r.store_connected),
     }
@@ -334,6 +337,7 @@ def open_conversation(
     store_id: uuid.UUID,
     customer_phone: str,
     customer_name: str | None = None,
+    queue: QueueMedia | None = None,
 ) -> dict[str, Any]:
     store = db.execute(text("SELECT id FROM stores WHERE id = :id"), {"id": store_id}).one_or_none()
     if store is None:
@@ -349,7 +353,7 @@ def open_conversation(
         {"sid": store_id, "phone": customer_phone},
     ).one_or_none()
     if existing is not None:
-        return get_conversation(db, access, existing.id)
+        return get_conversation(db, access, existing.id, queue=queue)
 
     cust = db.execute(
         text("SELECT id, name FROM customers WHERE phone_key = lower(btrim(:phone))"),
@@ -374,7 +378,10 @@ def open_conversation(
     return get_conversation(db, access, cid)
 
 
-def get_conversation(db: Session, access: Access, conversation_id: uuid.UUID) -> dict[str, Any]:
+def get_conversation(
+    db: Session, access: Access, conversation_id: uuid.UUID, *, queue: QueueMedia | None = None
+) -> dict[str, Any]:
+    """The conversation, marked as read; ``queue`` receives its files that nobody is loading."""
     row = db.execute(
         text(
             "SELECT c.*, s.name AS store_name, "
@@ -400,6 +407,8 @@ def get_conversation(db: Session, access: Access, conversation_id: uuid.UUID) ->
             ),
             {"id": conversation_id},
         )
+    if queue is not None:
+        whatsapp_media.resume(db, conversation_id, row.tenant_id, queue)
     # The newest page, plus one row that only tells whether there are older messages.
     msgs = db.execute(
         text(
@@ -424,6 +433,8 @@ def get_conversation(db: Session, access: Access, conversation_id: uuid.UUID) ->
             "delivery_status": m.delivery_status,
             "error_message": m.error_message,
             "order_id": str(m.order_id) if m.order_id else None,
+            "media": whatsapp_media.summary(m),
+            "details": m.details,
             "sender_name": m.sender_name,
             "created_at": m.created_at.isoformat(),
         }
@@ -432,16 +443,9 @@ def get_conversation(db: Session, access: Access, conversation_id: uuid.UUID) ->
     return summary
 
 
-def _clean(value: object) -> str:
-    """Trimmed text from an outside payload that PostgreSQL can store; "" if it is not text."""
-    if not isinstance(value, str):
-        return ""
-    return value.encode("utf-8", "ignore").decode("utf-8").replace("\x00", "").strip()
-
-
 def _error_details(error: dict[str, Any]) -> str:
     data = error.get("error_data")
-    return _clean(data.get("details")) if isinstance(data, dict) else ""
+    return clean(data.get("details")) if isinstance(data, dict) else ""
 
 
 def _refusal_reason(exc: Exception) -> str:
@@ -453,7 +457,7 @@ def _refusal_reason(exc: Exception) -> str:
             answer = None
         error = answer.get("error") if isinstance(answer, dict) else None
         if isinstance(error, dict):
-            reason = ": ".join(filter(None, (_clean(error.get("message")), _error_details(error))))
+            reason = ": ".join(filter(None, (clean(error.get("message")), _error_details(error))))
             if reason:
                 return reason
     return str(exc)
@@ -538,7 +542,7 @@ def _dispatch_to_meta_cloud_api(
         return None, "failed", reason[:MAX_REASON_LENGTH]
     ext_id = ""
     with suppress(Exception), resp:
-        ext_id = _clean(json.loads(resp.read())["messages"][0]["id"])
+        ext_id = clean(json.loads(resp.read())["messages"][0]["id"])
     if not ext_id:
         log.warning("Meta accepted a message without a readable message id")
         return None, "queued", NO_CONFIRMATION
@@ -686,9 +690,9 @@ def send_message(
     db.execute(
         text(
             "UPDATE whatsapp_conversations SET last_message_at = now(), "
-            "last_message_preview = :preview WHERE id = :id"
+            "last_message_preview = :preview, last_message_type = :mtype WHERE id = :id"
         ),
-        {"id": conversation_id, "preview": body[:200]},
+        {"id": conversation_id, "preview": body[:200], "mtype": message_type},
     )
 
     audit.record(
@@ -712,6 +716,8 @@ def send_message(
         "delivery_status": row.delivery_status,
         "error_message": row.error_message,
         "order_id": str(row.order_id) if row.order_id else None,
+        "media": None,
+        "details": None,
         "created_at": row.created_at.isoformat(),
     }
     return mid, message, deliver
@@ -724,11 +730,16 @@ def record_inbound_message(
     store_id: uuid.UUID,
     customer_phone: str,
     customer_name: str | None,
-    body: str,
+    content: Inbound,
     external_message_id: str | None,
 ) -> dict[str, Any]:
     """Idempotently store an inbound WhatsApp message and open the 24-hour window."""
     if external_message_id:
+        # The same webhook delivered twice at once: the second waits here, then finds the row.
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:ext, 0))"),
+            {"ext": external_message_id},
+        )
         dup = db.execute(
             text(
                 "SELECT id, conversation_id FROM whatsapp_messages WHERE external_message_id = :ext"
@@ -751,9 +762,10 @@ def record_inbound_message(
         text(
             "INSERT INTO whatsapp_conversations "
             "(id, tenant_id, store_id, customer_id, customer_phone, customer_name, status, "
-            "last_inbound_at, last_message_at, last_message_preview, unread_count) "
+            "last_inbound_at, last_message_at, last_message_preview, last_message_type, "
+            "unread_count) "
             "SELECT :id, :tid, :sid, c.id, :phone, coalesce(:name, c.name), 'open', "
-            "now(), now(), :prev, 1 "
+            "now(), now(), :prev, :mtype, 1 "
             "FROM (SELECT 1) AS _one "
             "LEFT JOIN ("
             "SELECT id, name FROM customers WHERE phone_key = lower(btrim(:phone)) LIMIT 1"
@@ -762,6 +774,7 @@ def record_inbound_message(
             "last_inbound_at = now(), "
             "last_message_at = now(), "
             "last_message_preview = EXCLUDED.last_message_preview, "
+            "last_message_type = EXCLUDED.last_message_type, "
             "unread_count = whatsapp_conversations.unread_count + 1, "
             "status = 'open' "
             "RETURNING id"
@@ -772,7 +785,8 @@ def record_inbound_message(
             "sid": store_id,
             "phone": norm_phone,
             "name": customer_name or None,
-            "prev": body[:200],
+            "prev": content.body[:200] or None,
+            "mtype": content.message_type,
         },
     ).scalar_one()
 
@@ -781,48 +795,56 @@ def record_inbound_message(
         text(
             "INSERT INTO whatsapp_messages "
             "(id, tenant_id, conversation_id, direction, message_type, body, "
-            "external_message_id, delivery_status, created_at) "
+            "external_message_id, delivery_status, media_id, media_status, media_mime, "
+            "media_filename, details, created_at) "
             # Not now(): the messages of one webhook share a transaction and must keep order.
-            "VALUES (:id, :tid, :cid, 'inbound', 'text', :body, :ext, 'received', "
-            "clock_timestamp())"
+            "VALUES (:id, :tid, :cid, 'inbound', :mtype, :body, :ext, 'received', "
+            ":media_id, :media_status, :media_mime, :media_filename, "
+            "CAST(:details AS jsonb), clock_timestamp())"
         ),
         {
             "id": mid,
             "tid": tenant_id,
             "cid": conv_id,
-            "body": body[:4096],
+            "mtype": content.message_type,
+            "body": content.body,
             "ext": external_message_id,
+            "media_id": content.media_id,
+            "media_status": content.media_status,
+            "media_mime": content.media_mime,
+            "media_filename": content.media_filename,
+            "details": json.dumps(content.details) if content.details is not None else None,
         },
     )
     return {"id": str(mid), "conversation_id": str(conv_id), "duplicate": False}
 
 
-def _objects(value: object) -> list[dict[str, Any]]:
-    """The JSON objects in a payload list; anything malformed is left out."""
-    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
-
-
 def _status_reason(status: dict[str, Any]) -> str | None:
     """Why Meta reports a message as failed, from the first of its ``errors``."""
     errors = status.get("errors")
-    for error in _objects(errors[:1] if isinstance(errors, list) else None):
-        reason = _error_details(error) or _clean(error.get("message")) or _clean(error.get("title"))
+    for error in objects(errors[:1] if isinstance(errors, list) else None):
+        reason = _error_details(error) or clean(error.get("message")) or clean(error.get("title"))
         return reason[:MAX_REASON_LENGTH] or None
     return None
 
 
-def process_webhook_payload(engine: Engine, payload: dict[str, Any]) -> int:
-    """Process an official Meta Cloud API webhook payload idempotently across entries."""
+def process_webhook_payload(
+    engine: Engine, payload: dict[str, Any], *, queue: QueueMedia | None = None
+) -> int:
+    """Process an official Meta Cloud API webhook payload idempotently across entries.
+
+    ``queue`` receives each newly stored message with a file, once it is committed.
+    """
     processed = 0
     conn_cache: dict[str, tuple[uuid.UUID, uuid.UUID] | None] = {}
-    for entry in _objects(payload.get("entry")):
-        for change in _objects(entry.get("changes")):
+    for entry in objects(payload.get("entry")):
+        for change in objects(entry.get("changes")):
             value = change.get("value")
             if not isinstance(value, dict):
                 continue
             meta = value.get("metadata") or {}
-            phone_number_id = meta.get("phone_number_id") if isinstance(meta, dict) else None
-            if not isinstance(phone_number_id, str) or not phone_number_id:
+            phone_number_id = clean(meta.get("phone_number_id")) if isinstance(meta, dict) else ""
+            if not phone_number_id:
                 continue
 
             if phone_number_id not in conn_cache:
@@ -840,36 +862,35 @@ def process_webhook_payload(engine: Engine, payload: dict[str, Any]) -> int:
             tenant_id, store_id = cached
 
             contacts = {
-                _clean(c.get("wa_id")): _clean(c["profile"].get("name")) or None
-                for c in _objects(value.get("contacts"))
+                clean(c.get("wa_id")): clean(c["profile"].get("name"))[:120] or None
+                for c in objects(value.get("contacts"))
                 if isinstance(c.get("profile"), dict)
             }
 
+            to_download: list[uuid.UUID] = []
             with tenant_transaction(engine, tenant_id) as db:
-                for msg in _objects(value.get("messages")):
-                    sender = str(msg.get("from") or "")
-                    ext_id = str(msg.get("id") or "") or None
-                    raw_text_obj = msg.get("text")
-                    text_obj: dict[str, Any] = (
-                        raw_text_obj if isinstance(raw_text_obj, dict) else {}
+                for msg in objects(value.get("messages")):
+                    sender = clean(msg.get("from")).lstrip("+")
+                    content = whatsapp_media.parse_message(msg)
+                    if not sender or content is None:
+                        continue
+                    stored = record_inbound_message(
+                        db,
+                        tenant_id=tenant_id,
+                        store_id=store_id,
+                        customer_phone=f"+{sender}",
+                        customer_name=contacts.get(sender),
+                        content=content,
+                        external_message_id=clean(msg.get("id"))[:160] or None,
                     )
-                    body = _clean(text_obj.get("body")) or "[media]"
-                    if sender:
-                        record_inbound_message(
-                            db,
-                            tenant_id=tenant_id,
-                            store_id=store_id,
-                            customer_phone=f"+{sender.lstrip('+')}",
-                            customer_name=contacts.get(sender),
-                            body=body,
-                            external_message_id=ext_id,
-                        )
-                        processed += 1
+                    processed += 1
+                    if content.media_status == "pending" and not stored["duplicate"]:
+                        to_download.append(uuid.UUID(stored["id"]))
 
                 status_by_ext: dict[str, str] = {}
                 reason_by_ext: dict[str, str] = {}
-                for st in _objects(value.get("statuses")):
-                    ext_id = _clean(st.get("id"))
+                for st in objects(value.get("statuses")):
+                    ext_id = clean(st.get("id"))
                     status = st.get("status")
                     if ext_id and status in (
                         "sent",
@@ -899,4 +920,7 @@ def process_webhook_payload(engine: Engine, payload: dict[str, Any]) -> int:
                             "unconfirmed": NO_CONFIRMATION,
                         },
                     )
+            if queue is not None:
+                for message_id in to_download:
+                    queue(tenant_id, message_id)
     return processed

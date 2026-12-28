@@ -1611,6 +1611,26 @@
     "tooManyValues": "Use at most {max} values.",
     "valueTooLong": "Each value can be at most {max, number, ::group-off} characters.",
     "unread": "{count, plural, one {# unread message} other {# unread messages}}",
+    "media": {
+      "kinds": {
+        "image": "Photo",
+        "sticker": "Sticker",
+        "audio": "Audio",
+        "video": "Video",
+        "document": "Document",
+        "location": "Location",
+        "contacts": "Contact",
+        "unsupported": "Unsupported message"
+      },
+      "download": "Download",
+      "downloading": "Downloading…",
+      "failed": "Could not download this file.",
+      "tryAgain": "Try again",
+      "expired": "WhatsApp no longer has this file.",
+      "tooLarge": "This file is over 25 MB. Open it in WhatsApp.",
+      "unsupported": "This message type can't be shown here. Open it in WhatsApp.",
+      "openMap": "Open map"
+    },
     "delivery": {
       "received": "Received",
       "queued": "Queued",

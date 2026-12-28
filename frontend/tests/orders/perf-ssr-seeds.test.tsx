@@ -388,6 +388,24 @@ describe("serverOperationalScreens loaders", () => {
     expect(await getServerSalesDrafts("en")).toEqual([DRAFT_ORDER]);
   });
 
+  it.each([
+    [undefined, true],
+    [null, true],
+    ["image", true],
+    [5, false],
+  ])("seeds the inbox when last_message_type is %s: %s", async (lastType, accepted) => {
+    const conversation = { ...CONVERSATION, last_message_type: lastType };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url.endsWith("/api/v1/me")
+          ? new Response(JSON.stringify(fullMe), { status: 200 })
+          : new Response(JSON.stringify({ conversations: [conversation] }), { status: 200 }),
+      ),
+    );
+    expect((await getServerInbox("en")) !== null).toBe(accepted);
+  });
+
   it("returns null when /me lacks permission, mismatches locale, or has no session", async () => {
     const limitedMe = { ...ME("en"), tabs: ["orders"], permissions: ["store.view"] };
     vi.stubGlobal(

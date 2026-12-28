@@ -49,6 +49,7 @@ COURIERS = "/api/v1/couriers"
 SHIPMENTS = "/api/v1/delivery/shipments"
 RETURNS = "/api/v1/returns"
 CONVERSATIONS = "/api/v1/chat/conversations"
+CHAT_MEDIA = CONVERSATIONS + "/{id}/messages/{id}/media"
 _PRODUCT = {
     "version": 1,
     "code": "TAKEN",
@@ -181,6 +182,9 @@ _WRITES: list[Call] = [
     ("chat-send-empty", "POST", CONVERSATIONS + "/{id}/messages", "json", {}),
     ("chat-send-junk", "POST", CONVERSATIONS + "/{id}/messages", "raw", "[1]"),
     ("chat-send-valid", "POST", CONVERSATIONS + "/{id}/messages", "json", {"body": "Hi"}),
+    ("chat-media", "GET", CHAT_MEDIA, "json", None),
+    ("chat-media-retry", "POST", CHAT_MEDIA + "/retry", "json", None),
+    ("chat-media-retry-junk", "POST", CHAT_MEDIA + "/retry", "raw", "[1]"),
     ("chat-simulate-empty", "POST", CONVERSATIONS + "/{id}/simulate-inbound", "json", {}),
     ("chat-simulate-junk", "POST", CONVERSATIONS + "/{id}/simulate-inbound", "raw", "[1]"),
     (
