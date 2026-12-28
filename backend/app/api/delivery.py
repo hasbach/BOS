@@ -275,9 +275,7 @@ def export_manifest() -> ResponseReturnValue:
 
     def _generate() -> Iterator[str]:
         with tenant_transaction(engine, tenant_id) as db:
-            yield from delivery.iter_manifest_csv(
-                db, access, courier_id=courier_id, status=status
-            )
+            yield from delivery.iter_manifest_csv(db, access, courier_id=courier_id, status=status)
 
     return Response(
         stream_with_context(_generate()),

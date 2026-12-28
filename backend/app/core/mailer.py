@@ -71,6 +71,7 @@ def _shutdown_executor() -> None:
     if executor is not None:
         executor.shutdown(wait=False)
 
+
 # One "@", no whitespace or control characters anywhere: header injection is refused before
 # a message is built.
 _ADDRESS_RE = re.compile(r"^[^@\s\x00-\x1f\x7f]+@([A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+)$")
