@@ -17,6 +17,7 @@ from app.core.db import transaction
 from app.core.security import hash_token
 from tests.dbsupport import TwoTenants
 
+# Sessions are created at this fixed time, so lookups must pass it (or one near it) as now.
 NOW = datetime(2026, 11, 11, 12, 0, tzinfo=UTC)
 
 
@@ -187,7 +188,7 @@ def test_revoked_session_is_not_found(app_engine: Engine, fresh_tenants: TwoTena
     with transaction(app_engine) as db:
         assert sessions.revoke(db, record.id, user_id=a.user_id) is True
     with transaction(app_engine) as db:
-        assert sessions.lookup(db, token) is None
+        assert sessions.lookup(db, token, now=NOW) is None
         assert sessions.revoke(db, record.id, user_id=a.user_id) is False
 
 
@@ -201,7 +202,7 @@ def test_revoke_one_only_touches_the_given_users_session(
         # Another user (even in another business) cannot end it by guessing its id.
         assert sessions.revoke(db, record.id, user_id=b.user_id) is False
     with transaction(app_engine) as db:
-        assert sessions.lookup(db, token) is not None
+        assert sessions.lookup(db, token, now=NOW) is not None
 
 
 def test_revoke_needs_exactly_one_owner(app_engine: Engine, fresh_tenants: TwoTenants) -> None:
@@ -214,23 +215,27 @@ def test_revoke_needs_exactly_one_owner(app_engine: Engine, fresh_tenants: TwoTe
 
 def test_operator_session_can_be_revoked(app_engine: Engine, fresh_tenants: TwoTenants) -> None:
     with transaction(app_engine) as db:
-        token, record = sessions.create_operator_session(db, operator_id=fresh_tenants.operator_id)
+        token, record = sessions.create_operator_session(
+            db, operator_id=fresh_tenants.operator_id, now=NOW
+        )
     with transaction(app_engine) as db:
         assert sessions.revoke(db, record.id, operator_id=fresh_tenants.operator_id) is True
     with transaction(app_engine) as db:
-        assert sessions.lookup(db, token) is None
+        assert sessions.lookup(db, token, now=NOW) is None
 
 
 def test_revoke_all_for_a_user(app_engine: Engine, fresh_tenants: TwoTenants) -> None:
     a, b = fresh_tenants.a, fresh_tenants.b
     with transaction(app_engine) as db:
         tokens = [_user(db, fresh_tenants)[0] for _ in range(3)]
-        other, _ = sessions.create_user_session(db, user_id=b.user_id, tenant_id=b.tenant_id)
+        other, _ = sessions.create_user_session(
+            db, user_id=b.user_id, tenant_id=b.tenant_id, now=NOW
+        )
     with transaction(app_engine) as db:
         assert sessions.revoke_all_for_user(db, a.user_id) == 3
     with transaction(app_engine) as db:
-        assert all(sessions.lookup(db, t) is None for t in tokens)
-        assert sessions.lookup(db, other) is not None
+        assert all(sessions.lookup(db, t, now=NOW) is None for t in tokens)
+        assert sessions.lookup(db, other, now=NOW) is not None
 
 
 def test_revoke_all_except_the_current_one(app_engine: Engine, fresh_tenants: TwoTenants) -> None:
@@ -241,8 +246,8 @@ def test_revoke_all_except_the_current_one(app_engine: Engine, fresh_tenants: Tw
     with transaction(app_engine) as db:
         assert sessions.revoke_others_for_user(db, a.user_id, keep.id) == 2
     with transaction(app_engine) as db:
-        assert sessions.lookup(db, keep_token) is not None
-        assert all(sessions.lookup(db, t) is None for t in others)
+        assert sessions.lookup(db, keep_token, now=NOW) is not None
+        assert all(sessions.lookup(db, t, now=NOW) is None for t in others)
 
 
 def test_list_shows_only_the_users_live_sessions(

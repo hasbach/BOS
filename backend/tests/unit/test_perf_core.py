@@ -47,7 +47,9 @@ def _session_record(
     )
 
 
-def _base_config(*, testing: bool = True, mail_outbox_dir: str = "", smtp_host: str = "smtp.test") -> Config:
+def _base_config(
+    *, testing: bool = True, mail_outbox_dir: str = "", smtp_host: str = "smtp.test"
+) -> Config:
     return Config(
         secret_key=STRONG_KEY,
         database_url=DATABASE_URL,
@@ -331,9 +333,7 @@ def test_make_engine_passes_pool_args_and_prepare_threshold_none(
 
     monkeypatch.setattr(db_mod, "create_engine", fake_create_engine)
 
-    db_mod.make_engine(
-        DATABASE_URL, pool_size=12, max_overflow=4, pool_recycle=600, pool_timeout=8
-    )
+    db_mod.make_engine(DATABASE_URL, pool_size=12, max_overflow=4, pool_recycle=600, pool_timeout=8)
 
     assert captured["url"] == DATABASE_URL
     kwargs = captured["kwargs"]
@@ -354,7 +354,7 @@ def test_mailer_send_async_is_synchronous_in_testing_mode() -> None:
     cfg = _base_config(testing=True)
     m = mailer.Mailer(cfg, MagicMock())
     calls: list[str] = []
-    m.send = lambda *a, **kw: (calls.append("sent") or True)  # type: ignore[method-assign]
+    m.send = lambda *a, **kw: calls.append("sent") or True  # type: ignore[method-assign]
 
     result = m.send_async("a@example.test", "Subj", "Body", tenant_id=uuid.uuid4(), purpose="test")
 

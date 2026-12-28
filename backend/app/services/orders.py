@@ -215,11 +215,7 @@ def _resolve_lines(
     )
 
     variant_ids = list(
-        {
-            line.variant_id
-            for line in lines
-            if not line.is_custom and line.variant_id is not None
-        }
+        {line.variant_id for line in lines if not line.is_custom and line.variant_id is not None}
     )
     variants_by_id: dict[uuid.UUID, Any] = {}
     if variant_ids:

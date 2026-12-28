@@ -11,13 +11,14 @@ Two connections are used on purpose:
 from __future__ import annotations
 
 import uuid
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import Connection, Engine, text
+from sqlalchemy import Connection, Engine, event, text
 
 # Every M0 table protected by row-level security, with the column that holds the tenant, and
 # the default warehouse every business has (M1). A plain ``World`` has exactly one row in each.
@@ -125,6 +126,58 @@ def as_operator(app: Engine) -> Iterator[Connection]:
             yield conn
         finally:
             trans.rollback()
+
+
+@dataclass
+class PlanRecord:
+    """What ``record_plans`` saw after each run of the watched statement."""
+
+    runs: Counter[int] = field(default_factory=Counter)  # backend pid -> times run
+    plans: list[tuple[int, int]] = field(default_factory=list)  # (generic, custom), if prepared
+    modes: list[str] = field(default_factory=list)  # plan_cache_mode
+
+
+@contextmanager
+def record_plans(engine: Engine, marker: str, *, prepared: bool) -> Iterator[PlanRecord]:
+    """Watch how statements starting with ``marker`` are run and planned on ``engine``.
+
+    The engine is left as configured unless ``prepared`` is true: then its connections
+    prepare statements after five runs, and are discarded again on exit.
+    """
+    record = PlanRecord()
+
+    def prepare_after_five_runs(dbapi_connection: Any, *_: Any) -> None:
+        dbapi_connection.prepare_threshold = 5
+
+    def inspect(_conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        if not statement.startswith(marker):
+            return
+        connection = cursor.connection
+        record.runs[connection.info.backend_pid] += 1
+        record.plans.extend(
+            connection.execute(
+                "SELECT generic_plans, custom_plans FROM pg_prepared_statements "
+                "WHERE starts_with(statement, %s)",
+                (marker,),
+                prepare=False,
+            ).fetchall()
+        )
+        record.modes.append(
+            connection.execute(
+                "SELECT current_setting('plan_cache_mode')", prepare=False
+            ).fetchone()[0]
+        )
+
+    if prepared:
+        event.listen(engine, "checkout", prepare_after_five_runs)
+    event.listen(engine, "after_cursor_execute", inspect)
+    try:
+        yield record
+    finally:
+        event.remove(engine, "after_cursor_execute", inspect)
+        if prepared:
+            event.remove(engine, "checkout", prepare_after_five_runs)
+            engine.dispose()
 
 
 def insert(conn: Connection, table: str, **values: Any) -> None:

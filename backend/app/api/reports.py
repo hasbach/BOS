@@ -21,9 +21,7 @@ bp = Blueprint("reports", __name__, url_prefix="/api/v1")
 CURRENCIES = frozenset({"USD", "LBP"})
 
 
-def _parse_iso_bound(
-    raw: str | None, field: str, *, end_of_day: bool = False
-) -> datetime | None:
+def _parse_iso_bound(raw: str | None, field: str, *, end_of_day: bool = False) -> datetime | None:
     if not raw:
         return None
     cleaned = raw.strip()
