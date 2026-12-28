@@ -428,7 +428,7 @@ it("does not retry a successful empty shortcut from the browser", async () => {
 it("silently falls back to the browser shortcut after an unsuccessful server read", async () => {
   const serverFetch = setup(owner, () => apiError(500, "internal_error"));
   const element = await sales();
-  expect(serverFetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(["/api/v1/me", path]);
+  expect(serverFetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(["/api/v1/me", path, "/api/v1/orders"]);
   const calls = catalogApi(() => reply(200, firstPage));
   renderMe(element, owner);
   expect(await screen.findByRole("link", { name: /21 variants low or out of stock/ })).toHaveTextContent("Blue jeans 32");
